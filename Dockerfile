@@ -12,9 +12,25 @@
 
 # CI also reads its Rust version from this pin.
 FROM --platform=$BUILDPLATFORM rust:1.99.0-bookworm@sha256:114c7a4425406451c2866b6aafe69fe29b1b298832db1277d411ac73c82d04d6 AS build
-ARG TARGETARCH
 ARG BUILDARCH
 WORKDIR /src
+
+# cargo-about writes the image's licence notices (tools/image-notices.sh). The
+# release binary runs on the build machine, pinned by SHA-256 per architecture.
+RUN set -eux; \
+    version=0.9.3; \
+    case "$BUILDARCH" in \
+      amd64) arch=x86_64; sha256=3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4 ;; \
+      arm64) arch=aarch64; sha256=eb4d9ff6ebd2518152a8308729431a04b3836e71d2bd5ead7aea69f91a71162e ;; \
+      *) echo "unsupported architecture: $BUILDARCH" >&2; exit 1 ;; \
+    esac; \
+    name="cargo-about-$version-$arch-unknown-linux-musl"; \
+    curl -fsSL -o /tmp/about.tgz "https://github.com/EmbarkStudios/cargo-about/releases/download/$version/$name.tar.gz"; \
+    echo "$sha256  /tmp/about.tgz" | sha256sum -c -; \
+    tar -xzf /tmp/about.tgz -C /usr/local/bin --strip-components=1 "$name/cargo-about"; \
+    rm /tmp/about.tgz
+
+ARG TARGETARCH
 
 # Cross linkers and C compilers (ring and SQLite contain C code).
 ENV CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
@@ -55,7 +71,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     target="$(cat /rust-target)"; \
     cargo build --release --locked --target "$target" -p postkeep; \
     install -D -m 0755 "target/$target/release/postkeep" /out/postkeep; \
-    mkdir -p /out/data
+    mkdir -p /out/data /out/doc; \
+    sh tools/image-notices.sh "$target" /out/doc/THIRD-PARTY-NOTICES.txt; \
+    install -m 0644 LICENSE /out/doc/LICENSE
 
 # Pinned by digest; bump the digest by hand when the base image updates.
 FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f
@@ -81,6 +99,7 @@ LABEL org.opencontainers.image.title="postkeep" \
 
 COPY --from=build /out/postkeep /usr/local/bin/postkeep
 COPY --from=build --chown=65532:65532 /out/data /data
+COPY --from=build /out/doc /usr/share/doc/postkeep
 
 # The built-in defaults listen on 0.0.0.0:8080 and use ./postkeep.db.
 # This working directory makes that file /data/postkeep.db.

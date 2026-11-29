@@ -1,0 +1,26 @@
+# Licence files that cargo-about cannot match by itself but whose crates ship a
+# real notice. Each entry is checked against the file's SHA-256: when a crate
+# update changes the file, cargo-about warns, tools/image-notices.sh fails, and
+# the entry needs a look. An entry also fails the image build once its crate
+# leaves Cargo.lock, which is intended: remove it.
+# tools/image-notices.sh appends this file last, since TOML puts tables after
+# the top-level keys.
+
+[chrono.clarify]
+license = "MIT OR Apache-2.0"
+[[chrono.clarify.files]]
+path = "LICENSE.txt"
+checksum = "946c9835d8034d24404f8cfec5f4654cee5dad17e944afc3d06d742cf2882831"
+
+# Apache-2.0, plus the MIT notice for code whose authors have not relicensed it.
+[rmcp.clarify]
+license = "Apache-2.0 AND MIT"
+[[rmcp.clarify.files]]
+path = "LICENSE"
+checksum = "0382b0057770ca05e9c350a50aa3b1c1fea84da0bc81d723bf00b9aa841be58a"
+
+[rmcp-macros.clarify]
+license = "Apache-2.0 AND MIT"
+[[rmcp-macros.clarify.files]]
+path = "LICENSE"
+checksum = "0382b0057770ca05e9c350a50aa3b1c1fea84da0bc81d723bf00b9aa841be58a"

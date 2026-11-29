@@ -104,6 +104,11 @@ commit with no parent runs every list too. The nightly schedule and a hand
 `workflow_dispatch` run every check; `release.yml` calls the same checks on
 hand-pushed `v*` tags other than `-dev.N`, without inheriting secrets.
 
+The image carries postkeep's `LICENSE` and `THIRD-PARTY-NOTICES.txt` in
+`/usr/share/doc/postkeep`. `tools/image-notices.sh` writes the second at build
+time with cargo-about from `Cargo.lock` and the `allow` list in `deny.toml`,
+and fails the build for a crate whose licence that list does not cover.
+
 A push to `main` runs `main.yml`, not the checks again: direct pushes are
 refused, and the required checks already passed on the up-to-date pull
 request. It tags every merge `vX.Y.Z-dev.N` and publishes that tag's image

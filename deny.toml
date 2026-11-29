@@ -19,6 +19,7 @@ ignore = [
     { id = "RUSTSEC-2026-0459", reason = "SQLite before 3.54 can return uninitialized page-cache memory when it opens a database with a crafted -wal file; postkeep opens only the SQLite file its operator configures, and whoever can write that file can already mint access tokens to every connected mailbox; sqlx-sqlite 0.9.0 caps libsqlite3-sys below 0.38" },
     # Drop when chrono leaves Cargo.lock (cargo deny then warns
     # advisory-not-detected): https://gitlab.com/postkeep/postkeep/-/issues/136
+    # Also drop its entry in tools/licence-clarify.toml.
     { id = "RUSTSEC-2026-0543", reason = "chrono 0.4.45 is unmaintained, with no safe upgrade; async-imap, rmcp, schemars and postkeep's own crates still depend on it" },
 ]
 

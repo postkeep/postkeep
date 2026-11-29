@@ -1,0 +1,17 @@
+Third-party licence notices for postkeep
+
+postkeep itself is MIT-licensed; its licence is the LICENSE file beside this
+one. The Rust crates linked into the postkeep binary are listed below, each
+under the licence text that applies to it.
+{{#each licenses}}
+
+================================================================================
+{{{name}}}
+
+Used by:
+{{#each used_by}}
+- {{{crate.name}}} {{{crate.version}}}
+{{/each}}
+
+{{{text}}}
+{{/each}}

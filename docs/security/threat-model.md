@@ -448,7 +448,8 @@ are signed with HMAC-SHA256 over `timestamp.body`.
 `cargo-deny` (advisories, licences, sources, bans) in CI; `Cargo.lock`
 committed and builds `--locked`; the build and runtime base images pinned
 by digest and bumped by hand. CI runs on GitHub-hosted runners. The image is
-distroless, runs as a non-root user, and holds only the binary.
+distroless, runs as a non-root user, and holds only the binary and its licence
+notices.
 
 ## Assumptions and residual risks
 
