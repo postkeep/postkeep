@@ -263,6 +263,39 @@ async fn a_new_uidvalidity_moves_the_cursor_to_the_current_position() {
     setup.watchers.shutdown(Duration::from_secs(2)).await;
 }
 
+/// Mail that arrives while the webhook is off is not read when it is turned
+/// back on: the session starts from the mail then in the INBOX, and looks only
+/// for what arrives after that.
+#[tokio::test]
+async fn mail_from_while_the_webhook_was_off_is_not_read_after_it_is_turned_on() {
+    let setup = setup(7, 11).await;
+    setup.watchers.refresh(&setup.account);
+    setup.wait_for_cursor(cursor_at(7, 10)).await;
+
+    let store = &setup.store;
+    store
+        .set_webhook_enabled(&setup.account, false)
+        .await
+        .unwrap();
+    setup.watchers.refresh(&setup.account);
+    setup.wait_until_ended().await;
+    setup.server.show(7, 14);
+    store
+        .set_webhook_enabled(&setup.account, true)
+        .await
+        .unwrap();
+    setup.watchers.refresh(&setup.account);
+    setup.wait_for_cursor(cursor_at(7, 13)).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(setup.server.sent("UID SEARCH"), 0, "old mail is not read");
+
+    // A message arrives: the session looks for it after the new cursor.
+    setup.server.show(7, 15);
+    setup.wait_for_cursor(cursor_at(7, 14)).await;
+    assert_eq!(setup.server.sent("UID SEARCH UID 14:*"), 1);
+    setup.watchers.shutdown(Duration::from_secs(2)).await;
+}
+
 /// The webhook is deleted before the INBOX gets a new `UIDVALIDITY`. The
 /// session ends the watcher and logs out.
 #[tokio::test]

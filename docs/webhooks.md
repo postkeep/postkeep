@@ -492,8 +492,9 @@ rejected password is on record it is `needs_password` instead.
   id, so older messages past that page are not reported. A webhook the user
   turned off stays off.
 - Existing mail is never reported: watching starts at the newest message
-  when the webhook is first enabled, and again if the Inbox's `UIDVALIDITY`
-  changes.
+  when the webhook is first enabled, again each time it is turned back on
+  after being off, and again if the Inbox's `UIDVALIDITY` changes. Mail
+  that arrived while the webhook was off is not reported.
 
 [`get_webhook_status`](reference/tools.md#get_webhook_status) and
 [`set_webhook_enabled`](reference/tools.md#set_webhook_enabled)

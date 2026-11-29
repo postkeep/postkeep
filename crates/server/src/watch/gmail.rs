@@ -1157,20 +1157,70 @@ mod tests {
         harness::finish(&setup).await;
     }
 
-    async fn set_webhook_enabled(setup: &harness::ProviderSetup, enabled: bool) {
-        let mut hook = setup.store.webhook(&setup.account).await.unwrap().unwrap();
-        hook.settings.enabled = enabled;
-        setup
-            .store
-            .save_webhook(&setup.account, &hook.settings)
-            .await
-            .unwrap();
+    /// Mail that arrives while the webhook is off is not reported when it is
+    /// turned back on; mail after that is.
+    #[tokio::test]
+    async fn mail_from_while_the_webhook_was_off_is_not_reported_after_it_is_turned_on() {
+        let mut setup = provider_setup(Provider::Gmail).await;
+        store_position(&setup, 100).await;
+        harness::save_webhook_enabled(&setup, false).await;
+        setup.watchers.refresh(&setup.account);
+        harness::until(async || setup.watchers.running() == 0).await;
+        // Gmail lists the message that arrived while off only from the old history id.
+        let from = |id: &str| query_param("startHistoryId", id);
+        Mock::given(method("GET"))
+            .and(path(HISTORY_PATH))
+            .and(from("100"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(history_body(
+                "150",
+                "while-off",
+                None,
+            )))
+            .mount(&setup.server)
+            .await;
+        for id in ["while-off", "after"] {
+            Mock::given(method("GET"))
+                .and(path(format!("{LIST_PATH}/{id}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(metadata_body(id)))
+                .mount(&setup.server)
+                .await;
+        }
+        Mock::given(method("POST"))
+            .and(path(WATCH_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_json(watch_response("200")))
+            .mount(&setup.server)
+            .await;
+
+        harness::save_webhook_enabled(&setup, true).await;
+        setup.watchers.refresh(&setup.account);
+        let history_id = async || {
+            let hook = setup.store.webhook(&setup.account).await.unwrap().unwrap();
+            GmailPosition::parse(hook.position.as_deref()).map(|position| position.history_id)
+        };
+        // A reset position is `None`; wait for the baseline the new session stores.
+        harness::until(async || history_id().await.is_some_and(|id| id != 100)).await;
+        let hook = setup.store.webhook(&setup.account).await.unwrap().unwrap();
+        assert_eq!(hook.last_sequence, 0, "an event was queued for old mail");
+        assert!(setup.receiver.requests.try_recv().is_err());
+
+        Mock::given(method("GET"))
+            .and(path(HISTORY_PATH))
+            .and(from("200"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(history_body("250", "after", None)),
+            )
+            .mount(&setup.server)
+            .await;
+        setup.watchers.schedule_gmail_catch_up(&setup.account);
+        let got = harness::next_event(&mut setup.receiver).await;
+        assert_eq!(got.json()["id"], "gmail.after");
+        harness::finish(&setup).await;
     }
 
     #[tokio::test]
     async fn replacement_watcher_waits_until_gmail_stop_finishes() {
         let setup = provider_setup(Provider::Gmail).await;
-        set_webhook_enabled(&setup, false).await;
+        harness::save_webhook_enabled(&setup, false).await;
         // A stored watch is what makes the disabled session call users.stop.
         setup
             .store
@@ -1215,7 +1265,7 @@ mod tests {
 
         // Re-enable while users.stop is still in flight. The replacement
         // must not call users.watch until that stop has finished.
-        set_webhook_enabled(&setup, true).await;
+        harness::save_webhook_enabled(&setup, true).await;
         setup.watchers.refresh(&setup.account);
         harness::wait_for_requests(&setup.server, "POST", WATCH_PATH, 1).await;
         let gap = watched

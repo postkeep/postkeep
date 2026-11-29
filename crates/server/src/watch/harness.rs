@@ -350,6 +350,26 @@ pub(super) async fn disable_webhook_like_mcp(setup: &ProviderSetup) {
     setup.watchers.refresh(&setup.account);
 }
 
+/// Turns the webhook back on through `Store::set_webhook_enabled`, then
+/// `Watchers::refresh`, as the MCP tool does.
+pub(super) async fn enable_webhook_like_mcp(setup: &ProviderSetup) {
+    setup
+        .store
+        .set_webhook_enabled(&setup.account, true)
+        .await
+        .unwrap();
+    setup.watchers.refresh(&setup.account);
+}
+
+/// Saves the webhook's settings with `enabled` as given, as the account page
+/// does. It tells no watcher.
+pub(super) async fn save_webhook_enabled(setup: &ProviderSetup, enabled: bool) {
+    let mut hook = setup.store.webhook(&setup.account).await.unwrap().unwrap();
+    hook.settings.enabled = enabled;
+    let save = setup.store.save_webhook(&setup.account, &hook.settings);
+    save.await.unwrap();
+}
+
 /// Waits until the account's outbox has reached `sequence`.
 pub(super) async fn wait_for_sequence(setup: &ProviderSetup, sequence: i64) {
     let last = async || {

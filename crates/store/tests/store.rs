@@ -881,8 +881,12 @@ async fn exercise_webhooks(store: &Store) {
             .contains(&account.id)
     );
 
-    // Events kept while it was off are skipped when it is turned back on.
-    // The cursor survives.
+    // Events kept while it was off are skipped when it is turned back on, and
+    // so is the mail that arrived meanwhile: the cursor and position are reset.
+    store
+        .set_watch_position(&account.id, "position-1")
+        .await
+        .unwrap();
     assert!(matches!(
         store
             .append_mail_event(&account.id, r#"{"n":3}"#, None)
@@ -896,7 +900,7 @@ async fn exercise_webhooks(store: &Store) {
     assert!(resumed.paused_at.is_none());
     assert_eq!(resumed.consecutive_failures, 0);
     assert_eq!(resumed.delivered_sequence, before.last_sequence);
-    assert_eq!(resumed.cursor, Some(cursor));
+    assert_eq!((resumed.cursor, resumed.position), (None, None));
     assert_eq!(
         store.pending_mail_event_count(&account.id).await.unwrap(),
         0
@@ -908,6 +912,23 @@ async fn exercise_webhooks(store: &Store) {
             .unwrap()
             .contains(&account.id)
     );
+
+    // Saving an off webhook back on resets them the same way; any other save
+    // keeps them.
+    store.set_watch_cursor(&account.id, cursor).await.unwrap();
+    store
+        .set_watch_position(&account.id, "position-2")
+        .await
+        .unwrap();
+    changed.enabled = false;
+    store.save_webhook(&account.id, &changed).await.unwrap();
+    let hook = store.webhook(&account.id).await.unwrap().unwrap();
+    assert_eq!(hook.cursor, Some(cursor));
+    assert_eq!(hook.position.as_deref(), Some("position-2"));
+    changed.enabled = true;
+    store.save_webhook(&account.id, &changed).await.unwrap();
+    let hook = store.webhook(&account.id).await.unwrap().unwrap();
+    assert_eq!((hook.cursor, hook.position), (None, None));
 
     // Turning off through the same call clears a later pause and stays off.
     for _ in 0..MAX_CONSECUTIVE_FAILURES {

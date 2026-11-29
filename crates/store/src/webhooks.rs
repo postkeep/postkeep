@@ -15,6 +15,18 @@ pub const MAX_CONSECUTIVE_FAILURES: i64 = 10;
 /// Deliveries kept per account.
 pub const KEPT_DELIVERIES: i64 = 20;
 
+/// Assignments that clear the watch cursor and position of a webhook that is
+/// off. The watcher then starts from the mail in the Inbox when it is turned
+/// on, as for a first start, and does not report what arrived while it was off.
+/// `webhooks.` names the stored row, since `excluded` has the same columns.
+macro_rules! reset_watch_when_off {
+    () => {
+        "uid_validity = CASE WHEN webhooks.enabled = 0 THEN NULL ELSE webhooks.uid_validity END, \
+         last_uid = CASE WHEN webhooks.enabled = 0 THEN NULL ELSE webhooks.last_uid END, \
+         watch_position = CASE WHEN webhooks.enabled = 0 THEN NULL ELSE webhooks.watch_position END, "
+    };
+}
+
 /// What a user configures.
 #[derive(Clone)]
 pub struct WebhookSettings {
@@ -368,9 +380,12 @@ impl Store {
     /// that is paused clears the failure count and any pause. Enabling one
     /// that was off, or changing its URL, also skips events that were not
     /// delivered yet. Saving a paused webhook with the same URL keeps those
-    /// events, so they are delivered once the pause is cleared. The watch
-    /// position is always kept, so no old mail is reported again. Where none is
-    /// stored, the filter rules an older build left when it deleted one go.
+    /// events, so they are delivered once the pause is cleared. A save that
+    /// finds the webhook off clears the watch cursor and position, so the next
+    /// watcher starts from the mail then in the Inbox and the mail that arrived
+    /// while it was off is not reported; any other save keeps them, so no old
+    /// mail is reported again. Where no webhook is stored, the filter rules an
+    /// older build left when it deleted one go.
     ///
     /// The auth header value and the signing secret are stored under the data
     /// key that [`Store::data_key`] finds or makes for the account's tenant,
@@ -409,7 +424,7 @@ impl Store {
         .bind(&account.0)
         .execute(&mut *tx)
         .await?;
-        sqlx::query(
+        sqlx::query(concat!(
             "INSERT INTO webhooks (account_id, enabled, url, auth_header_name, auth_header_value_ciphertext, \
              signing, signing_secret_ciphertext, include_sender, consecutive_failures, created_at, updated_at) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0, $9, $9) \
@@ -417,14 +432,15 @@ impl Store {
              consecutive_failures = CASE WHEN excluded.enabled = 1 AND (webhooks.enabled = 0 OR webhooks.url <> excluded.url OR webhooks.paused_at IS NOT NULL) \
                  THEN 0 ELSE webhooks.consecutive_failures END, \
              delivered_sequence = CASE WHEN excluded.enabled = 1 AND (webhooks.enabled = 0 OR webhooks.url <> excluded.url) \
-                 THEN webhooks.last_sequence ELSE webhooks.delivered_sequence END, \
-             paused_at = NULL, \
+                 THEN webhooks.last_sequence ELSE webhooks.delivered_sequence END, ",
+            reset_watch_when_off!(),
+            "paused_at = NULL, \
              disabled_reason = CASE WHEN excluded.enabled = 1 THEN NULL ELSE webhooks.disabled_reason END, \
              enabled = excluded.enabled, url = excluded.url, auth_header_name = excluded.auth_header_name, \
              auth_header_value_ciphertext = excluded.auth_header_value_ciphertext, signing = excluded.signing, \
              signing_secret_ciphertext = excluded.signing_secret_ciphertext, \
              include_sender = excluded.include_sender, updated_at = excluded.updated_at",
-        )
+        ))
         .bind(&account.0)
         .bind(flag(settings.enabled))
         .bind(&settings.url)
@@ -689,10 +705,12 @@ impl Store {
     /// Turns delivery on or off without changing the URL or secrets.
     ///
     /// Enabling clears a pause and the failure count. Events kept while the
-    /// user had turned the webhook off are skipped; events kept only while
-    /// it was paused are kept. Disabling leaves the queue and the failure
-    /// count, clears any pause, and stays off: later failures do not turn
-    /// it back on.
+    /// user had turned the webhook off are skipped, and so is the mail that
+    /// arrived while it was off: the watch cursor and position are cleared, and
+    /// the next watcher starts from the mail then in the Inbox. Events kept
+    /// only while it was paused are kept. Disabling leaves the queue and the
+    /// failure count, clears any pause, and stays off: later failures do not
+    /// turn it back on.
     ///
     /// A row whose secrets cannot be decrypted is not enabled: the watcher
     /// cannot use it. Disabling that row still clears the flag and any
@@ -733,13 +751,14 @@ impl Store {
         if enabled {
             // `enabled` and `last_sequence` in the assignments are the
             // current row, on SQLite and on PostgreSQL.
-            sqlx::query(
-                "UPDATE webhooks SET \
-                 delivered_sequence = CASE WHEN enabled = 0 THEN last_sequence ELSE delivered_sequence END, \
+            sqlx::query(concat!(
+                "UPDATE webhooks SET ",
+                reset_watch_when_off!(),
+                "delivered_sequence = CASE WHEN enabled = 0 THEN last_sequence ELSE delivered_sequence END, \
                  consecutive_failures = 0, disabled_reason = NULL, paused_at = NULL, \
                  enabled = 1, updated_at = $1 \
-                 WHERE account_id = $2",
-            )
+                 WHERE account_id = $2"
+            ))
             .bind(now)
             .bind(&account.0)
             .execute(&self.pool)

@@ -2091,22 +2091,6 @@ mod tests {
         }
     }
 
-    async fn disable_webhook(setup: &harness::ProviderSetup) {
-        let mut settings = setup
-            .store
-            .webhook(&setup.account)
-            .await
-            .unwrap()
-            .unwrap()
-            .settings;
-        settings.enabled = false;
-        setup
-            .store
-            .save_webhook(&setup.account, &settings)
-            .await
-            .unwrap();
-    }
-
     #[tokio::test]
     async fn stale_subscription_removed_keeps_the_replacement() {
         let setup = provider_setup(Provider::Graph).await;
@@ -2159,7 +2143,7 @@ mod tests {
             .unwrap();
         // A disabled webhook makes the restarted watcher exit without
         // creating a replacement, so the assertion is about this delete.
-        disable_webhook(&setup).await;
+        harness::save_webhook_enabled(&setup, false).await;
 
         setup
             .watchers
@@ -2763,19 +2747,7 @@ mod tests {
 
         setup.watchers.schedule_graph_catch_up(&setup.account);
         harness::wait_for_requests(&setup.server, "GET", INBOX, 1).await;
-        let mut settings = setup
-            .store
-            .webhook(&setup.account)
-            .await
-            .unwrap()
-            .unwrap()
-            .settings;
-        settings.enabled = false;
-        setup
-            .store
-            .save_webhook(&setup.account, &settings)
-            .await
-            .unwrap();
+        harness::save_webhook_enabled(&setup, false).await;
         wait_until_catch_up_idle(&setup).await;
         assert_eq!(harness::requests(&setup.server, "GET", INBOX).await, 1);
         harness::finish(&setup).await;
@@ -3121,6 +3093,63 @@ mod tests {
         let hook = setup.store.webhook(&setup.account).await.unwrap().unwrap();
         assert!(!hook.settings.enabled);
         assert!(hook.paused_at.is_none());
+        harness::finish(&setup).await;
+    }
+
+    /// Mail that arrives while the webhook is off is not reported when it is
+    /// turned back on; mail after that is.
+    #[tokio::test]
+    async fn mail_from_while_the_webhook_was_off_is_not_reported_after_it_is_turned_on() {
+        let mut setup = provider_setup(Provider::Graph).await;
+        store_position(&setup).await;
+        harness::disable_webhook_like_mcp(&setup).await;
+        harness::until(async || setup.watchers.running() == 0).await;
+        // Far from its renewal, so the session neither creates nor renews.
+        let expires_at = postkeep_store::now() + 3 * 24 * 3600;
+        let live = graph_subscription("sub-live", "state", expires_at);
+        setup
+            .store
+            .save_push_subscription(&setup.account, &live)
+            .await
+            .unwrap();
+        let empty = || ResponseTemplate::new(200).set_body_json(json!({ "value": [] }));
+        // Graph lists the message that arrived while off only from the old position.
+        let off = tied_message("while-off", "2026-10-08T09:00:30Z");
+        Mock::given(method("GET"))
+            .and(path(INBOX))
+            .and(query_param(
+                "$filter",
+                "receivedDateTime ge 2026-10-08T09:00:00Z",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "value": [off] })))
+            .with_priority(1)
+            .mount(&setup.server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(INBOX))
+            .respond_with(empty())
+            .with_priority(5)
+            .mount(&setup.server)
+            .await;
+
+        harness::enable_webhook_like_mcp(&setup).await;
+        harness::wait_for_requests(&setup.server, "GET", INBOX, 1).await;
+        // The session's own catch-up holds the lock this one waits for.
+        setup.watchers.graph_catch_up(&setup.account).await.unwrap();
+        let hook = setup.store.webhook(&setup.account).await.unwrap().unwrap();
+        assert_eq!(hook.last_sequence, 0, "an event was queued for old mail");
+        assert!(setup.receiver.requests.try_recv().is_err());
+
+        let after = tied_message("after", "2099-01-01T00:00:00Z");
+        Mock::given(method("GET"))
+            .and(path(INBOX))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "value": [after] })))
+            .with_priority(2)
+            .mount(&setup.server)
+            .await;
+        setup.watchers.schedule_graph_catch_up(&setup.account);
+        let got = harness::next_event(&mut setup.receiver).await;
+        assert_eq!(got.json()["id"], "graph.after");
         harness::finish(&setup).await;
     }
 
