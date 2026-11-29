@@ -6,6 +6,8 @@
 use std::process::{Command, Output};
 use std::time::Duration;
 
+use postkeep_store::Store;
+
 fn postkeep(args: &[&str], env: &[(&str, String)]) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_postkeep"));
     command.env_clear().args(args);
@@ -23,15 +25,22 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-#[test]
-fn migrate_applies_pending_migrations_once() {
+#[tokio::test]
+async fn migrate_applies_pending_migrations_once() {
     let dir = tempfile::tempdir().unwrap();
+    // What the store applies to a database of its own.
+    let versions = Store::migrate(&sqlite_url(&dir, "expected.db")).await;
+    let numbers: Vec<_> = versions
+        .unwrap()
+        .iter()
+        .map(|v| format!("{v:04}"))
+        .collect();
     let env = [("POSTKEEP_DATABASE_URL", sqlite_url(&dir, "server.db"))];
     let first = postkeep(&["migrate"], &env);
     assert!(first.status.success(), "{}", text(&first.stderr));
     assert_eq!(
         text(&first.stdout),
-        "applied migrations 0001, 0002, 0003, 0004, 0005, 0006, 0007, 0008, 0009, 0010, 0011, 0012, 0013, 0014, 0015, 0016, 0017, 0018, 0019\n"
+        format!("applied migrations {}\n", numbers.join(", "))
     );
     let again = postkeep(&["migrate"], &env);
     assert!(again.status.success(), "{}", text(&again.stderr));

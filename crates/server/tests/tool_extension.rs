@@ -20,6 +20,7 @@ mod imap;
 #[path = "common/mcp_request.rs"]
 mod mcp_request;
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -612,28 +613,42 @@ async fn instructions(app: &Router) -> String {
 async fn the_extension_lists_its_tools_to_the_callers_it_picks() {
     let h = harness().await;
     let plain = listed(&h.plain, "workspace-key").await;
-    assert_eq!(plain.len(), 19);
-    let extended = listed(&h.extended, "workspace-key").await;
-    assert_eq!(extended.len(), 21, "list_folders stays the server's");
-    assert_eq!(&extended[..19], &plain[..]);
-    extended.iter().for_each(tool_list::assert_listed_metadata);
-    assert_eq!(extended[19]["name"], "get_account");
+    let core = plain.len();
+    let served: BTreeSet<_> = plain
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    let ours = server_tools().into_iter().map(|(name, ..)| name).chain([
+        "delete_message",
+        GET_MAILBOX_CAPABILITIES,
+        "upload_attachment",
+    ]);
     assert_eq!(
-        extended[19]["inputSchema"]["properties"]["mailbox"],
+        served,
+        ours.collect(),
+        "server_tools() is not the server's tool list"
+    );
+    let extended = listed(&h.extended, "workspace-key").await;
+    assert_eq!(extended.len(), core + 2, "list_folders stays the server's");
+    assert_eq!(&extended[..core], &plain[..]);
+    extended.iter().for_each(tool_list::assert_listed_metadata);
+    assert_eq!(extended[core]["name"], "get_account");
+    assert_eq!(
+        extended[core]["inputSchema"]["properties"]["mailbox"],
         json!({
             "description": "Mailbox to use: its id or email address. Omit it to use the default mailbox.",
             "type": "string"
         })
     );
-    assert_eq!(extended[19]["annotations"]["readOnlyHint"], true);
-    assert_eq!(extended[19]["title"], "get_account");
-    assert_eq!(extended[20]["name"], "disconnect_mailbox");
+    assert_eq!(extended[core]["annotations"]["readOnlyHint"], true);
+    assert_eq!(extended[core]["title"], "get_account");
+    assert_eq!(extended[core + 1]["name"], "disconnect_mailbox");
     assert_eq!(
-        extended[20]["inputSchema"]["properties"]["mailbox"],
+        extended[core + 1]["inputSchema"]["properties"]["mailbox"],
         json!({ "type": "string", "description": "The mailbox to disconnect." })
     );
-    assert_eq!(extended[20]["title"], "Disconnect mailbox");
-    let schema = &extended[20]["inputSchema"];
+    assert_eq!(extended[core + 1]["title"], "Disconnect mailbox");
+    let schema = &extended[core + 1]["inputSchema"];
     assert_eq!(schema["required"], json!(["mailbox"]));
     let details_schema = &schema["properties"]["details"];
     assert_eq!(
@@ -664,7 +679,7 @@ async fn the_extension_lists_its_tools_to_the_callers_it_picks() {
         json!({ "$ref": "#/$defs/loop", "type": any })
     );
     let other_app = listed(&h.extended, "other-app").await;
-    let account = &other_app[19];
+    let account = &other_app[core];
     assert_eq!(account["name"], "get_account");
     assert_eq!(account["title"], "Get account");
     assert_eq!(account["annotations"]["title"], "Get account");
@@ -882,8 +897,8 @@ async fn the_extension_and_usage_hook_see_the_narrowed_caller() {
     );
 }
 
-/// Every server tool but `delete_message`, with arguments, and whether it
-/// only reads.
+/// Every server tool but `delete_message`, `upload_attachment` and the
+/// capabilities one, with arguments, and whether it only reads.
 fn server_tools() -> Vec<(&'static str, Value, bool)> {
     vec![
         ("list_folders", json!({}), true),

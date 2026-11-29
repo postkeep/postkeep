@@ -811,6 +811,7 @@ async fn check_tools(harness: &Harness) {
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
     let listed: Value = serde_json::from_str(&reply.body).unwrap();
     let tools = listed["result"]["tools"].as_array().unwrap();
+    // The one place the tool count is pinned: bump it when a tool is added or dropped.
     assert_eq!(tools.len(), 19);
     for tool in tools {
         tool_list::assert_listed_metadata(tool);

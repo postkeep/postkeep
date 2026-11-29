@@ -515,10 +515,17 @@ fn migrations_root() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations")
 }
 
+/// The version of every migration in `backend`'s folder, which a fresh
+/// database applies.
+async fn migration_versions(backend: Backend) -> Vec<i64> {
+    let folder = migrations_root().join(backend.folder());
+    let migrator = sqlx::migrate::Migrator::new(folder.as_path()).await;
+    migrator.unwrap().iter().map(|m| m.version).collect()
+}
+
 #[derive(Debug, Clone, Copy)]
 enum Backend {
     Sqlite,
-    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
     Postgres,
 }
 
@@ -650,6 +657,17 @@ impl Database {
     }
 }
 
+/// The one place the migration count is pinned: adding or dropping a
+/// migration fails here until the range is changed on purpose. Every other
+/// test reads the versions from the folders.
+#[tokio::test]
+async fn both_folders_hold_the_same_migrations() {
+    for backend in [Backend::Sqlite, Backend::Postgres] {
+        let versions = migration_versions(backend).await;
+        assert_eq!(versions, (1..=19).collect::<Vec<_>>(), "{backend:?}");
+    }
+}
+
 #[tokio::test]
 async fn both_folders_start_with_the_released_migrations_byte_for_byte() {
     let root = migrations_root();
@@ -744,7 +762,7 @@ async fn exercise_filled_0_3_2(backend: Backend) {
             .iter()
             .map(|(version, _)| *version)
             .collect::<Vec<_>>(),
-        (1..=19).collect::<Vec<_>>()
+        migration_versions(db.backend).await
     );
     let imap = store
         .upsert_account("filled@example.com", &secret("abcdabcdabcdabcd"))
@@ -912,20 +930,24 @@ async fn exercise_migrate(backend: Backend) {
 
     let behind = Database::fresh(backend).await;
     behind.migrate_through(&FIRST_FIVE).await;
+    let missing = migration_versions(behind.backend)
+        .await
+        .split_off(FIRST_FIVE.len());
     let err = connect(behind.url.clone()).await.unwrap_err();
     assert!(
-        matches!(&err, StoreError::PendingMigrations(pending) if pending.as_slice() == [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]),
+        matches!(&err, StoreError::PendingMigrations(pending) if *pending == missing),
         "{err}"
     );
+    let numbers: Vec<_> = missing
+        .iter()
+        .map(|version| format!("{version:04}"))
+        .collect();
     assert_eq!(
         err.to_string(),
-        "the database is missing migrations 0006, 0007, 0008, 0009, 0010, 0011, 0012, 0013, 0014, 0015, 0016, 0017, 0018, 0019"
+        format!("the database is missing migrations {}", numbers.join(", "))
     );
     assert_eq!(behind.applied().await.len(), 5, "nothing was applied");
-    assert_eq!(
-        Store::migrate(&behind.url).await.unwrap(),
-        [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
-    );
+    assert_eq!(Store::migrate(&behind.url).await.unwrap(), missing);
     assert_eq!(
         Store::migrate(&behind.url).await.unwrap(),
         Vec::<i64>::new()
@@ -948,15 +970,13 @@ async fn exercise_migrate(backend: Backend) {
     behind.remove().await;
 
     let empty = Database::fresh(backend).await;
+    let all = migration_versions(empty.backend).await;
     let err = connect(empty.url.clone()).await.unwrap_err();
     assert!(
-        matches!(&err, StoreError::PendingMigrations(pending) if pending.len() == 19),
+        matches!(&err, StoreError::PendingMigrations(pending) if *pending == all),
         "{err}"
     );
-    assert_eq!(
-        Store::migrate(&empty.url).await.unwrap(),
-        (1..=19).collect::<Vec<_>>()
-    );
+    assert_eq!(Store::migrate(&empty.url).await.unwrap(), all);
     let applied = empty.applied().await;
     assert_eq!(
         applied[..8]
@@ -1403,7 +1423,10 @@ async fn exercise_external_principals(backend: Backend) {
     )
     .await
     .unwrap();
-    assert_eq!(db.applied().await.len(), 19);
+    assert_eq!(
+        db.applied().await.len(),
+        migration_versions(db.backend).await.len()
+    );
     assert_eq!(oauth_rows(store.pool()).await, [2, 2, 2, 2]);
     let created = sqlx::query("SELECT created_at FROM grants ORDER BY id")
         .fetch_all(store.pool())
@@ -1594,7 +1617,10 @@ async fn sqlite_0010_rolls_back_on_a_broken_foreign_key_and_runs_again_safely() 
     pool.close().await;
 
     Store::connect(&db.url, &key).await.unwrap().close().await;
-    assert_eq!(db.applied().await.len(), 19);
+    assert_eq!(
+        db.applied().await.len(),
+        migration_versions(db.backend).await.len()
+    );
     let pool = db.pool().await;
     sqlx::query("DELETE FROM _sqlx_migrations WHERE version = 10")
         .execute(&pool)
@@ -1602,7 +1628,11 @@ async fn sqlite_0010_rolls_back_on_a_broken_foreign_key_and_runs_again_safely() 
         .unwrap();
     pool.close().await;
     let store = Store::connect(&db.url, &key).await.unwrap();
-    assert_eq!(db.applied().await.len(), 19, "0010 ran again");
+    assert_eq!(
+        db.applied().await.len(),
+        migration_versions(db.backend).await.len(),
+        "0010 ran again"
+    );
     assert_eq!(oauth_rows(store.pool()).await, [2, 2, 2, 2]);
     assert_eq!(
         store

@@ -388,6 +388,13 @@ impl Reply {
     }
 }
 
+/// How many tools the server has of its own: the ones in the tools pin, which
+/// `pins.rs` holds equal to the live `tools/list`.
+fn core_tool_count() -> usize {
+    let pinned: Value = serde_json::from_str(include_str!("pins/tools-list.json")).unwrap();
+    pinned["result"]["tools"].as_array().unwrap().len()
+}
+
 async fn send(app: &Router, request: Request<Body>) -> Reply {
     let response = app.clone().oneshot(request).await.unwrap();
     let status = response.status();
@@ -828,7 +835,8 @@ async fn every_builder_addition_reaches_the_server_it_runs() {
             Some((400, CALLBACK_PAGE.to_owned()))
         );
         let listed = mcp_at(addr, "tools/list", json!({})).await;
-        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 20);
+        let tools = listed["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), core_tool_count() + 1);
         let listed = mcp_at(addr, "skills/list", json!({})).await;
         let skills = listed["result"]["skills"].as_array().unwrap();
         assert_eq!(
@@ -888,7 +896,10 @@ async fn the_principal_resolver_decides_mcp_access() {
     let (status, body) = mcp(&app, "embedding-key", "tools/list").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let listed: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 19);
+    assert_eq!(
+        listed["result"]["tools"].as_array().unwrap().len(),
+        core_tool_count()
+    );
     assert_eq!(resolver.calls.load(Ordering::SeqCst), 1);
 
     let (status, _) = mcp(&app, "some-token", "tools/list").await;
@@ -1102,7 +1113,11 @@ async fn the_tool_extension_lists_checks_and_runs_its_tools() {
     assert_eq!(status, StatusCode::OK, "{body}");
     let listed: Value = serde_json::from_str(&body).unwrap();
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!((tools.len(), &tools[19]["name"]), (20, &json!("get_plan")));
+    let core = core_tool_count();
+    assert_eq!(
+        (tools.len(), &tools[core]["name"]),
+        (core + 1, &json!("get_plan"))
+    );
     assert!(
         tools
             .iter()

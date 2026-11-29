@@ -15,6 +15,7 @@ mod bucket;
 mod common;
 mod imap;
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering::SeqCst};
 use std::time::{Duration, Instant};
@@ -658,37 +659,6 @@ async fn mcp_endpoint_lists_tools_and_reports_mail_errors() {
     );
 
     let tools = harness.rpc(&token, "tools/list", json!({})).await;
-    let mut names: Vec<&str> = tools["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|tool| tool["name"].as_str().unwrap())
-        .collect();
-    names.sort_unstable();
-    assert_eq!(
-        names,
-        [
-            "add_webhook_filter",
-            "create_draft",
-            "create_folder",
-            "delete_message",
-            "download_attachment",
-            GET_MAILBOX_CAPABILITIES,
-            "get_message",
-            "get_webhook_status",
-            "list_folders",
-            "list_webhook_filters",
-            "move_message",
-            "remove_webhook_filter",
-            "reply_to_message",
-            "search_messages",
-            "send_message",
-            "set_webhook_enabled",
-            "set_webhook_outbox_limits",
-            "update_flags",
-            "upload_attachment",
-        ]
-    );
     let listed = tools["tools"].as_array().unwrap();
     let find = |name: &str| listed.iter().find(|tool| tool["name"] == name).unwrap();
     let status_tool = find("get_webhook_status");
@@ -869,7 +839,7 @@ async fn tools_refuse_arguments_they_do_not_take() {
     let token = harness
         .sign_in("me@icloud.com", "abcd-efgh-ijkl-mnop")
         .await;
-    // Arguments each tool takes, for all nineteen.
+    // Arguments each tool takes, for every tool the server lists.
     let calls = json!({
         "list_folders": {},
         "search_messages": { "text": "budget" },
@@ -892,7 +862,17 @@ async fn tools_refuse_arguments_they_do_not_take() {
         "upload_attachment": {},
     });
     let calls = calls.as_object().unwrap();
-    assert_eq!(calls.len(), 19);
+    let listed = harness.rpc(&token, "tools/list", json!({})).await;
+    let names: BTreeSet<_> = listed["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        calls.keys().map(String::as_str).collect::<BTreeSet<_>>(),
+        names
+    );
     for (tool, arguments) in calls {
         let mut arguments = arguments.clone();
         arguments["importance"] = json!("high");

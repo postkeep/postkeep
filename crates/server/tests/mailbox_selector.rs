@@ -1,5 +1,5 @@
 //! The mailbox selector: with a principal resolver whose callers hold
-//! several mailboxes, each of the 19 tools takes a `mailbox` argument,
+//! several mailboxes, each tool takes a `mailbox` argument,
 //! acts on the mailbox it names, and refuses any other mailbox with the
 //! same unknown-mailbox error. Mailboxes fail in different, recognisable
 //! ways before any connection is made, which shows which one a tool opened.
@@ -12,6 +12,7 @@
     reason = "test helpers should fail loudly"
 )]
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -361,8 +362,14 @@ async fn every_schema_takes_mailbox_only_when_the_resolver_selects() {
     let h = harness(None).await;
     let selecting = listed_tools(&h.selecting).await;
     let plain = listed_tools(&h.plain).await;
-    assert_eq!(selecting.len(), 19);
-    assert_eq!(plain.len(), 19);
+    assert_eq!(selecting.len(), plain.len());
+    // `tools()` has arguments for exactly the server's tools.
+    let listed: BTreeSet<_> = plain
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    let ours: BTreeSet<_> = tools().iter().map(|(name, _)| *name).collect();
+    assert_eq!(listed, ours, "tools() is not the server's tool list");
     for (selecting, plain) in selecting.iter().zip(&plain) {
         let name = selecting["name"].as_str().unwrap();
         assert_eq!(name, plain["name"]);
