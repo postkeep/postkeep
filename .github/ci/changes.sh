@@ -26,6 +26,10 @@ self_test() {
   check 'unrelated docs' 'false false false false'
   commit README.md
   check 'README facts' 'false true false false'
+  commit llms-install.md
+  check 'install guide for agents' 'false true false false'
+  commit crates/server/skills/x/SKILL.md
+  check 'embedded skills feed Rust, site and image' 'true true true false'
   commit Cargo.toml
   check 'Cargo metadata feeds Rust, site, image and deploy' 'true true true true'
   commit crates/mail/src/lib.rs

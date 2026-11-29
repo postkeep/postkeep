@@ -1,0 +1,19 @@
+{
+  "name": "postkeep",
+  "owner": { "name": "postkeep" },
+  "metadata": { "description": "Email for your agent through postkeep Cloud: search, read, reply and file across your mailboxes." },
+  "plugins": [
+    {
+      "name": "postkeep",
+      "description": "Email for your agent through postkeep Cloud: search, read, reply and file across your mailboxes.",
+      "source": "./",
+      "strict": false,
+      "skills": [
+        "./crates/server/skills/cross-inbox-search",
+        "./crates/server/skills/multi-inbox-triage",
+        "./crates/server/skills/safe-bulk-cleanup"
+      ],
+      "mcpServers": { "postkeep": { "type": "http", "url": "https://mcp.postkeep.ai/mcp" } }
+    }
+  ]
+}

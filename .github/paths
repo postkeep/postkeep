@@ -17,10 +17,15 @@ rust-toolchain.toml
 [site]
 site/**
 README.md
+llms-install.md
+.claude-plugin/**
+gemini-extension.json
 docs/**
 Cargo.toml
 deploy/compose/.env.example
+crates/server/skills/**
 crates/server/tests/pins/tools-list.json
+crates/server/tests/pins/skills-list.json
 crates/mail/src/presets.rs
 .github/workflows/**
 .github/paths

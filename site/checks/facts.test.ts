@@ -12,9 +12,13 @@
 //   6. the independence line names the owner of every logo the site shows, as src/lib/LOGO-SOURCES.md records it
 //   7. the tool reference's parameter rows and destructive tools follow the tools pin
 //   8. each app-password link in crates/mail/src/presets.rs is on its provider's page and in docs/clients.md
+//   9. the generated regions (scripts/regions.ts) are current, and every /mcp address written as code is a known one
+//  10. the Claude plugin and Gemini extension manifests follow the skills, the address and src/data/clients.json
 import { expect, test } from "bun:test";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
+import { FILES, render } from "../scripts/regions";
+import clients from "../src/data/clients.json";
 import { items, slot, snippet, t } from "../src/lib/copy";
 import { SITE } from "../src/lib/data";
 import { LOGOS } from "../src/lib/logos.js";
@@ -168,4 +172,34 @@ test("8. each app-password link in crates/mail/src/presets.rs is on its provider
     expect(read(pages[i]!), `${pages[i]} must link ${url}`).toContain(`](${url})`);
     expect(disconnect, `docs/clients.md's Disconnect table must link ${url}`).toContain(`](${url})`);
   });
+});
+
+test("9. generated regions are current, and every address has a source", () => {
+  for (const file of FILES) expect(render(file, read(file)), `${file} has a stale generated region: run bun run regions in site/`).toBe(read(file));
+  // Every address that ends in /mcp and is written as code (inline or fenced) is the hosted one or the example.
+  const code = (md: string) => [...md.matchAll(/^ *```[^\n]*\n([\s\S]*?)^ *```$|`([^`\n]+)`/gm)].map((m) => m[1] ?? m[2]!);
+  const known = [clients.hosted, t("home.install.connect.url")];
+  for (const file of ["README.md", "llms-install.md", ...new Bun.Glob("docs/**/*.md").scanSync(ROOT)]) {
+    for (const chunk of code(read(file))) {
+      for (const [url] of chunk.matchAll(/https?:\/\/[^\s`'")]+\/mcp/g)) expect(known, `${file}: ${url} is neither clients.json's hosted address nor home.install.connect.url`).toContain(url);
+    }
+  }
+});
+
+test("10. the manifests follow the skills, the address and the matrix", () => {
+  const json = (path: string) => JSON.parse(read(path));
+  const { name, description, hosted } = clients;
+  const folders = readdirSync(join(ROOT, "crates/server/skills")).sort();
+  const pinnedSkills = (json("crates/server/tests/pins/skills-list.json").result.skills as { frontmatter: { name: string } }[]).map((x) => x.frontmatter.name);
+  expect(folders).toEqual(pinnedSkills.sort());
+  for (const folder of folders) expect(existsSync(join(ROOT, "crates/server/skills", folder, "SKILL.md")), folder).toBe(true);
+  expect(json(".claude-plugin/marketplace.json")).toEqual({
+    name,
+    owner: { name },
+    metadata: { description },
+    plugins: [{ name, description, source: "./", strict: false, skills: folders.map((f) => `./crates/server/skills/${f}`), mcpServers: { [name]: { type: "http", url: hosted } } }],
+  });
+  expect(existsSync(join(ROOT, ".claude-plugin/plugin.json"))).toBe(false);
+  const { version } = (Bun.TOML.parse(read("Cargo.toml")) as { workspace: { package: { version: string } } }).workspace.package;
+  expect(json("gemini-extension.json")).toEqual({ name, version, description, mcpServers: { [name]: { httpUrl: hosted } } });
 });

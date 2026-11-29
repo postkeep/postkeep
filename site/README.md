@@ -11,6 +11,7 @@ From this directory, with the [Bun](https://bun.sh) version pinned by `packageMa
 ```sh
 bun install --frozen-lockfile --ignore-scripts
 bun run dev            # Astro dev server
+bun run regions        # write the generated regions of README.md, docs/clients.md and llms-install.md
 bun run build          # static site in dist/
 bun run preview        # serve dist/
 bun run check          # types, build, facts test, content and dist (what a pull request should pass)

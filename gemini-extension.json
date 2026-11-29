@@ -1,0 +1,6 @@
+{
+  "name": "postkeep",
+  "version": "0.4.0",
+  "description": "Email for your agent through postkeep Cloud: search, read, reply and file across your mailboxes.",
+  "mcpServers": { "postkeep": { "httpUrl": "https://mcp.postkeep.ai/mcp" } }
+}

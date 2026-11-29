@@ -11,6 +11,12 @@ The app opens postkeep's sign-in page. Sign in with Microsoft or Google, or
 with your mailbox's address and an app password; the page shows how to
 create one.
 
+<!-- generated:hosted -->
+
+On postkeep Cloud the address is `https://mcp.postkeep.ai/mcp`. You sign in to your postkeep account, and one connection covers every mailbox you add there. The notes below about one mailbox for each connection and about `/account` are for a server you run.
+
+<!-- /generated -->
+
 > [!NOTE]
 > Each connection is one mailbox, so add the server to your agent app once
 > for each mailbox you want, with a different name for each where the app
@@ -18,6 +24,8 @@ create one.
 
 Your agent reads your mail, and text in a message can try to steer it: keep
 your app's approval prompts on for sending, moving and deleting.
+
+<!-- generated:apps -->
 
 ## Claude
 
@@ -48,10 +56,16 @@ Add the address to `~/.cursor/mcp.json`:
 { "mcpServers": { "postkeep": { "url": "https://mail.example.com/mcp" } } }
 ```
 
+On postkeep Cloud: [Add to Cursor](https://cursor.com/install-mcp?name=postkeep&config=eyJ1cmwiOiJodHRwczovL21jcC5wb3N0a2VlcC5haS9tY3AifQ%3D%3D).
+
 ## VS Code
 
 Run *MCP: Add Server*, choose *HTTP*, and paste the address, in GitHub
 Copilot agent mode.
+
+On postkeep Cloud: [Add to VS Code](https://vscode.dev/redirect?url=vscode%3Amcp%2Finstall%3F%257B%2522name%2522%253A%2522postkeep%2522%252C%2522type%2522%253A%2522http%2522%252C%2522url%2522%253A%2522https%253A%252F%252Fmcp.postkeep.ai%252Fmcp%2522%257D).
+
+<!-- /generated -->
 
 ## Other apps
 
@@ -63,6 +77,8 @@ Copilot agent mode.
 Replace `mail.example.com` with your server's host. If you already have a
 `mcpServers` object, add the `postkeep` entry to it.
 
+<!-- generated:other -->
+
 ### Claude Code
 
 Run this in your project, then use `/mcp` in Claude Code to sign in:
@@ -70,6 +86,56 @@ Run this in your project, then use `/mcp` in Claude Code to sign in:
 ```sh
 claude mcp add --transport http postkeep https://mail.example.com/mcp
 ```
+
+On postkeep Cloud, the plugin adds the server and its skills: `/plugin marketplace add postkeep/postkeep`, then `/plugin install postkeep@postkeep`.
+
+On postkeep Cloud:
+
+```sh
+claude mcp add --transport http postkeep https://mcp.postkeep.ai/mcp
+```
+
+### Codex
+
+Add the server, then sign in:
+
+```sh
+codex mcp add postkeep --url https://mail.example.com/mcp
+codex mcp login postkeep
+```
+
+On postkeep Cloud:
+
+```sh
+codex mcp add postkeep --url https://mcp.postkeep.ai/mcp
+codex mcp login postkeep
+```
+
+### Gemini CLI
+
+Run this in your project, then run `/mcp auth postkeep` in Gemini CLI to sign in:
+
+```sh
+gemini mcp add --transport http postkeep https://mail.example.com/mcp
+```
+
+On postkeep Cloud, the extension adds the server for you: `gemini extensions install https://github.com/postkeep/postkeep`.
+
+On postkeep Cloud:
+
+```sh
+gemini mcp add --transport http postkeep https://mcp.postkeep.ai/mcp
+```
+
+### LM Studio
+
+In LM Studio 0.4.10 or newer, open *Program → Install → Edit mcp.json* and add:
+
+```json
+{ "mcpServers": { "postkeep": { "url": "https://mail.example.com/mcp" } } }
+```
+
+On postkeep Cloud: [Add to LM Studio](https://lmstudio.ai/install-mcp?name=postkeep&config=eyJ1cmwiOiJodHRwczovL21jcC5wb3N0a2VlcC5haS9tY3AifQ%3D%3D).
 
 ### Cline
 
@@ -81,6 +147,12 @@ Open *MCP Servers → Configure → Configure MCP Servers* and add:
 
 Select *Authenticate* for postkeep, then finish in your browser.
 
+On postkeep Cloud:
+
+```json
+{ "mcpServers": { "postkeep": { "type": "streamableHttp", "url": "https://mcp.postkeep.ai/mcp" } } }
+```
+
 ### Devin Desktop (formerly Windsurf)
 
 Open *Agents → Customize → MCPs* and select *This computer*. Add the entry
@@ -89,6 +161,14 @@ in `~/.config/devin/mcp_config.json` (`%APPDATA%\devin\mcp_config.json` on Windo
 ```json
 { "mcpServers": { "postkeep": { "url": "https://mail.example.com/mcp", "transport": "http" } } }
 ```
+
+On postkeep Cloud:
+
+```json
+{ "mcpServers": { "postkeep": { "url": "https://mcp.postkeep.ai/mcp", "transport": "http" } } }
+```
+
+<!-- /generated -->
 
 ### Attaching large files
 

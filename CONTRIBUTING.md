@@ -152,6 +152,14 @@ UPDATE_PINS=1 cargo test -p postkeep --test pins
 That run skips the binary's test; the next run checks the binary against the
 new files.
 
+### Generated text
+
+Text between `<!-- generated:NAME -->` and `<!-- /generated -->` in `README.md`,
+`docs/clients.md` and `llms-install.md` is written by `site/scripts/regions.ts`:
+edit its source (`site/src/data/clients.json`, `docs/deployment.md` or
+`docs/reference/tools.md`), then run `bun run regions` in `site/`.
+`bun run check` fails when a region is stale.
+
 ### Integration tests
 
 `crates/mail/tests/greenmail.rs` runs against a local

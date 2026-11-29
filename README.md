@@ -8,6 +8,32 @@ and a webhook can tell it when new mail arrives.
 
 <a href="https://glama.ai/mcp/servers/postkeep/postkeep"><img width="380" height="200" src="https://glama.ai/mcp/servers/postkeep/postkeep/badge" alt="Glama MCP Server"></a>
 
+## Add it to your agent app
+
+<!-- generated:cloud -->
+
+**postkeep Cloud** is the hosted service. Free for 2 mailboxes, no card. Add `https://mcp.postkeep.ai/mcp` to your agent app ([steps for each app](docs/clients.md)), or start at [postkeep.ai](https://postkeep.ai).
+
+<!-- /generated -->
+
+<!-- generated:clients -->
+
+| Agent app | Add postkeep Cloud |
+| --- | --- |
+| [Claude](docs/clients.md#claude) | Paste `https://mcp.postkeep.ai/mcp` |
+| [ChatGPT](docs/clients.md#chatgpt) | Paste `https://mcp.postkeep.ai/mcp` |
+| [Grok](docs/clients.md#grok) | Paste `https://mcp.postkeep.ai/mcp` |
+| [Cursor](docs/clients.md#cursor) | [Add to Cursor](https://cursor.com/install-mcp?name=postkeep&config=eyJ1cmwiOiJodHRwczovL21jcC5wb3N0a2VlcC5haS9tY3AifQ%3D%3D) |
+| [VS Code](docs/clients.md#vs-code) | [Add to VS Code](https://vscode.dev/redirect?url=vscode%3Amcp%2Finstall%3F%257B%2522name%2522%253A%2522postkeep%2522%252C%2522type%2522%253A%2522http%2522%252C%2522url%2522%253A%2522https%253A%252F%252Fmcp.postkeep.ai%252Fmcp%2522%257D) |
+| [Claude Code](docs/clients.md#claude-code) | `claude mcp add --transport http postkeep https://mcp.postkeep.ai/mcp` |
+| [Codex](docs/clients.md#codex) | `codex mcp add postkeep --url https://mcp.postkeep.ai/mcp`<br>`codex mcp login postkeep` |
+| [Gemini CLI](docs/clients.md#gemini-cli) | `gemini mcp add --transport http postkeep https://mcp.postkeep.ai/mcp` |
+| [LM Studio](docs/clients.md#lm-studio) | [Add to LM Studio](https://lmstudio.ai/install-mcp?name=postkeep&config=eyJ1cmwiOiJodHRwczovL21jcC5wb3N0a2VlcC5haS9tY3AifQ%3D%3D) |
+| [Cline](docs/clients.md#cline) | [JSON entry](docs/clients.md#cline) |
+| [Devin Desktop (formerly Windsurf)](docs/clients.md#devin-desktop-formerly-windsurf) | [JSON entry](docs/clients.md#devin-desktop-formerly-windsurf) |
+
+<!-- /generated -->
+
 ## Mailboxes
 
 | Mailbox | How you connect |

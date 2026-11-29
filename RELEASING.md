@@ -74,6 +74,8 @@ First merge a `chore: release vX.Y.Z` pull request that writes the
 version into `Cargo.toml` and `Cargo.lock` and the release's section into
 `CHANGELOG.md`, from the titles merged since the last release. release-plz
 prepares it (`release-plz.toml`); no workflow runs release-plz yet.
+The same pull request sets `version` in `gemini-extension.json` to match
+`Cargo.toml`; the site's facts test fails when they differ.
 Without that bump the image would still report the tag, since its build
 stamps the tag into the binary, but a local `cargo build` and the image
 published from `main` report the workspace version in `Cargo.toml`.

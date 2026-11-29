@@ -12,6 +12,7 @@
 //   the site's origin becomes its path; "#a" and other absolute URLs stay;
 // - a "> [!NOTE]" or "> [!TIP]" blockquote becomes :::note or :::tip, and [!IMPORTANT], [!WARNING] and
 //   [!CAUTION] become :::caution, the quote marks removed, closed by ":::".
+// - generated-region marker lines ("<!-- generated:NAME -->", "<!-- /generated -->", see regions.ts) are dropped.
 // It stops, naming the file, on a missing title or description, a link to no file, or a "> [!" left over.
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, relative, resolve } from "node:path";
@@ -76,7 +77,7 @@ function description(file: string, body: string): string {
 }
 
 function convert(file: string): string {
-  const md = readFileSync(file, "utf8");
+  const md = readFileSync(file, "utf8").replace(/^<!-- \/?generated(:\w+)? -->\n/gm, "");
   const head = /^# (.+)\n/.exec(md);
   if (!head) fail(file, 'no "# " title on its first line');
   const body = outsideFences(md.slice(head[0].length).replace(/^\n+/, ""), (text) =>
