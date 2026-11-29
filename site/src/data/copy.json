@@ -1078,6 +1078,18 @@
       "n": "D54",
       "text": "On this page"
     },
+    "docs.xray.seen": {
+      "n": "D55",
+      "text": "What a person sees"
+    },
+    "docs.xray.sent": {
+      "n": "D56",
+      "text": "What was sent"
+    },
+    "docs.xray.returned": {
+      "n": "D57",
+      "text": "What postkeep returns"
+    },
     "compare.title": {
       "n": "C1",
       "text": "Cloud or self-host"

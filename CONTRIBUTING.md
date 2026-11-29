@@ -152,6 +152,14 @@ UPDATE_PINS=1 cargo test -p postkeep --test pins
 That run skips the binary's test; the next run checks the binary against the
 new files.
 
+`crates/server/tests/fixtures/xray/` holds five mails with planted parts and
+the Markdown `get_message` returns for each, which a unit test compares. After
+an intended converter change, rewrite them the same way:
+
+```sh
+UPDATE_PINS=1 cargo test -p postkeep --lib xray_mails
+```
+
 ### Generated text
 
 Text between `<!-- generated:NAME -->` and `<!-- /generated -->` in `README.md`,

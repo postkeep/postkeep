@@ -315,6 +315,8 @@ MCP client ──HTTPS──▶ reverse proxy / Fly edge ──▶ postkeep ─�
   line-height, or by position, clip, transform, mask, a filter other than
   opacity() or CSS containment is kept, and so is the content of a closed
   `<details>`, which the person can open.
+  The [Hidden text X-Ray](https://postkeep.dev/docs/security/xray/) shows
+  five test mails and what is returned for each.
   The server never fetches a URL from a message. A message without an HTML
   part gives its plain-text body as sent, without Markdown escapes, apart
   from the invisible characters and controls below.

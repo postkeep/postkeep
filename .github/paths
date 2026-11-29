@@ -26,6 +26,8 @@ deploy/compose/.env.example
 crates/server/skills/**
 crates/server/tests/pins/tools-list.json
 crates/server/tests/pins/skills-list.json
+crates/server/tests/pins/instructions.txt
+crates/server/tests/fixtures/xray/**
 crates/mail/src/presets.rs
 .github/workflows/**
 .github/paths
@@ -48,6 +50,8 @@ site/**
 docs/**
 deploy/compose/.env.example
 crates/server/tests/pins/tools-list.json
+crates/server/tests/pins/instructions.txt
+crates/server/tests/fixtures/xray/**
 .github/workflows/**
 .github/paths
 .github/ci/**

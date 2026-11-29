@@ -14,6 +14,7 @@
 //   8. each app-password link in crates/mail/src/presets.rs is on its provider's page and in docs/clients.md
 //   9. the generated regions (scripts/regions.ts) are current, and every /mcp address written as code is a known one
 //  10. the Claude plugin and Gemini extension manifests follow the skills, the address and src/data/clients.json
+//  11. the X-Ray's last box is the server's pinned answer, and its first box is what that answer says
 import { expect, test } from "bun:test";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
@@ -21,8 +22,10 @@ import { FILES, render } from "../scripts/regions";
 import clients from "../src/data/clients.json";
 import { items, slot, snippet, t } from "../src/lib/copy";
 import { SITE } from "../src/lib/data";
+import { esc } from "../src/lib/highlight";
 import { LOGOS } from "../src/lib/logos.js";
 import { mcpToolTable, rowsOf, tableOf } from "../src/lib/tools";
+import { MAILS } from "../src/lib/xray";
 
 const ROOT = resolve(import.meta.dir, "../..");
 const read = (path: string) => readFileSync(join(ROOT, path), "utf8");
@@ -202,4 +205,14 @@ test("10. the manifests follow the skills, the address and the matrix", () => {
   expect(existsSync(join(ROOT, ".claude-plugin/plugin.json"))).toBe(false);
   const { version } = (Bun.TOML.parse(read("Cargo.toml")) as { workspace: { package: { version: string } } }).workspace.package;
   expect(json("gemini-extension.json")).toEqual({ name, version, description, mcpServers: { [name]: { httpUrl: hosted } } });
+});
+
+test("11. the X-Ray's last box is the server's pinned answer, and its first box is what that answer says", () => {
+  const page = read("site/dist/docs/security/xray/index.html");
+  for (const m of MAILS) {
+    const box = page.match(new RegExp(`<pre [^>]*id="xray-${m.id}-returned"[^>]*>([\\s\\S]*?)</pre>`))?.[1];
+    expect(box?.replace(/<!--[\s\S]*?-->|<[^>]*>/g, ""), `#xray-${m.id}-returned`).toBe(esc(m.returned));
+    const said = m.returned.replace(/\\u\{([0-9a-f]+)\}/g, (_, hex: string) => String.fromCodePoint(parseInt(hex, 16)));
+    expect(said.split("\n\n"), `${m.id}: the first box's lines`).toEqual(m.still);
+  }
 });

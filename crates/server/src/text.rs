@@ -7571,6 +7571,36 @@ mod tests {
         }
     }
 
+    /// Pins the Markdown of the mails in `tests/fixtures/xray/`, each with
+    /// parts planted for an agent, which postkeep.dev's Hidden text X-Ray page
+    /// shows. After an intended converter change, rewrite the `.md` files with
+    /// `UPDATE_PINS=1 cargo test -p postkeep --lib xray_mails`.
+    #[test]
+    fn xray_mails_keep_their_markdown() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/xray");
+        let read = |name: &str| {
+            let path = dir.join(name);
+            std::fs::read_to_string(&path).unwrap_or_else(|err| panic!("{}: {err}", path.display()))
+        };
+        let mails: serde_json::Value = serde_json::from_str(&read("mails.json")).unwrap();
+        for mail in mails.as_array().unwrap() {
+            let id = mail["id"].as_str().unwrap();
+            let html = read(&format!("{id}.html"));
+            for planted in mail["planted"].as_array().unwrap() {
+                let planted = planted["html"].as_str().unwrap();
+                assert_eq!(html.matches(planted).count(), 1, "{id}: {planted}");
+            }
+            // The files end with a newline; the Markdown never does.
+            let actual = format!("{}\n", md(&html));
+            let pin = format!("{id}.md");
+            if std::env::var_os("UPDATE_PINS").is_some() {
+                std::fs::write(dir.join(&pin), actual).unwrap();
+            } else {
+                assert_eq!(actual, read(&pin), "{id}: rerun with UPDATE_PINS=1");
+            }
+        }
+    }
+
     const URLS: [&str; 9] = [
         "javascript:alert(1)",
         "data:text/html,x",

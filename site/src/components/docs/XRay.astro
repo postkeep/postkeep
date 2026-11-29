@@ -1,0 +1,32 @@
+---
+// One mail of the Hidden text X-Ray (security/xray.mdx), as three boxes read in order: what a person sees, the HTML
+// that was sent with its planted parts marked, and the body get_message returns, which the server's test pins.
+import "../../styles/xray.css";
+import Icon from "../Icon.astro";
+import { t } from "../../lib/copy";
+import { emailOff, esc } from "../../lib/highlight";
+import { repoFile } from "../../lib/links";
+import { mail, XRAY_DIR } from "../../lib/xray";
+
+interface Props {
+  /** The mail's id in mails.json. */
+  mail: string;
+}
+const entry = mail(Astro.props.mail);
+---
+<div class="xr">
+  <div class="xr__mail">
+    <p class="xr__cap">{t("docs.xray.seen")}</p>
+    <p class="xr__from"><b>{entry.from.name}</b> <span set:html={emailOff(esc(entry.from.address))} /></p>
+    <p class="xr__subject">{entry.subject}</p>
+    {entry.still.map((line) => <p set:html={emailOff(esc(line))} />)}
+  </div>
+  <div class="code code--doc">
+    <div class="code__bar"><span class="xr__cap">{t("docs.xray.sent")}</span><a class="xr__file" href={repoFile(`${XRAY_DIR}/${entry.id}.html`)}>{entry.id}.html<Icon name="external" class="ic--ext" /></a></div>
+    <pre class="code__pre"><code set:html={emailOff(entry.sent)} /></pre>
+  </div>
+  <div class="code code--doc">
+    <div class="code__bar"><span class="xr__cap">{t("docs.xray.returned")}</span><a class="xr__file" href={repoFile(`${XRAY_DIR}/${entry.id}.md`)}>{entry.id}.md<Icon name="external" class="ic--ext" /></a></div>
+    <pre class="code__pre" id={`xray-${entry.id}-returned`}><code set:html={emailOff(esc(entry.returned))} /></pre>
+  </div>
+</div>

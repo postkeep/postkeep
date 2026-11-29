@@ -38,6 +38,10 @@ self_test() {
   check 'provider facts' 'true true true false'
   commit crates/server/tests/pins/tools-list.json
   check 'tool pin' 'true true true true'
+  commit crates/server/tests/fixtures/xray/visible.md
+  check 'X-Ray pin' 'true true true true'
+  commit crates/server/tests/pins/instructions.txt
+  check 'instructions pin' 'true true true true'
   commit docs/guide.md
   check 'docs feed site and deploy' 'false true false true'
   commit .dockerignore
