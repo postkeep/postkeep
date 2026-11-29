@@ -111,6 +111,9 @@ test("3. install snippets follow the docs, and repository links and the Rust ver
   const deployment = read("docs/deployment.md");
   const first = (heading: string) => blocks(section(deployment, heading))[0]!;
   expect(fill("home.install.snippet")).toBe(first("Docker"));
+  // Step 02 of the home's install lists the variables the Docker command sets, with or without a value.
+  const vars = [...first("Docker").matchAll(/-e (POSTKEEP_\w+)/g)].map((m) => `<span class="tk-v">${m[1]}</span>`).join("\n");
+  expect(html).toContain(`<pre class="code__pre"><code>${vars}</code>`);
   expect(fill("home.install.snippet.compose")).toBe(first("Docker Compose"));
   expect(fill("home.install.snippet.binary")).toBe(first("Plain binary"));
   expect(blocks(section(readme, "Install"))).toEqual([first("Docker Compose")]);

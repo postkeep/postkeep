@@ -290,7 +290,7 @@
       "n": "H14",
       "kind": "code",
       "lang": "sh",
-      "text": "# 1. Generate a master key once, and keep a copy of master.key somewhere safe\ntest -s master.key || (umask 077 && docker run --rm {image} generate-key > master.key)\n\n# 2. From the folder with master.key, start the server behind your HTTPS proxy\ndocker run -d --name postkeep -p 127.0.0.1:8080:8080 \\\n  -v postkeep:/data \\\n  -e POSTKEEP_PUBLIC_URL=https://mail.example.com \\\n  -e POSTKEEP_MASTER_KEY=\"$(cat master.key)\" \\\n  -e POSTKEEP_ALLOWED_EMAILS=alice@example.com \\\n  {image}"
+      "text": "# 1. Generate a master key once, and keep a copy of master.key somewhere safe\ntest -s master.key || (umask 077 && docker run --rm {image} generate-key > master.key)\n\n# 2. From the folder with master.key, start the server behind your HTTPS proxy\nPOSTKEEP_MASTER_KEY=\"$(cat master.key)\" docker run -d --name postkeep -p 127.0.0.1:8080:8080 \\\n  -v postkeep:/data \\\n  -e POSTKEEP_PUBLIC_URL=https://mail.example.com \\\n  -e POSTKEEP_MASTER_KEY \\\n  -e POSTKEEP_ALLOWED_EMAILS=alice@example.com \\\n  {image}"
     },
     "home.install.tabs.compose": {
       "n": "H15",

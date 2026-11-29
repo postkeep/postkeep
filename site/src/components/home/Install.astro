@@ -13,7 +13,7 @@ import { highlight } from "../../lib/highlight";
 
 const sh = snippet("home.install.snippet");
 const key = highlight(sh.text.split("\n").find((l) => l.includes("generate-key"))!, sh.lang).replace(/ (\S+)$/, '<span class="cmd__br"> \\\n  </span><span class="cmd__sp"> </span>$1');
-const VARS = [...sh.text.matchAll(/-e (POSTKEEP_\w+)=/g)].map((m) => m[1]!);
+const VARS = [...sh.text.matchAll(/-e (POSTKEEP_\w+)/g)].map((m) => m[1]!);
 const apps = pair("home.works.apps", APPS);
 // What each step ends with: the key command, the variables, the address and the apps.
 const ENDS = pair("home.install.steps", ["key", "env", "connect"] as const);

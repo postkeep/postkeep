@@ -107,15 +107,19 @@ Without Compose, run the image behind your own HTTPS proxy:
 test -s master.key || (umask 077 && docker run --rm postkeep/postkeep generate-key > master.key)
 
 # 2. From the folder with master.key, start the server behind your HTTPS proxy
-docker run -d --name postkeep -p 127.0.0.1:8080:8080 \
+POSTKEEP_MASTER_KEY="$(cat master.key)" docker run -d --name postkeep -p 127.0.0.1:8080:8080 \
   -v postkeep:/data \
   -e POSTKEEP_PUBLIC_URL=https://mail.example.com \
-  -e POSTKEEP_MASTER_KEY="$(cat master.key)" \
+  -e POSTKEEP_MASTER_KEY \
   -e POSTKEEP_ALLOWED_EMAILS=alice@example.com \
   postkeep/postkeep
 ```
 
 The proxy needs the [notes below](#reverse-proxy-notes).
+
+`-e POSTKEEP_MASTER_KEY` has no value, so Docker takes it from the
+`POSTKEEP_MASTER_KEY=` before `docker run`, and the key is on no command line,
+where `ps` shows it to other users.
 
 ## Plain binary
 
@@ -241,7 +245,8 @@ fly apps create my-postkeep --org personal
 fly volumes create postkeep_data --size 1 --region sin -y -c deploy/fly/fly.toml
 # Generate a master key once, and keep a copy of master.key somewhere safe
 test -s master.key || (umask 077 && docker run --rm postkeep/postkeep generate-key > master.key)
-fly secrets set POSTKEEP_MASTER_KEY="$(cat master.key)" -c deploy/fly/fly.toml
+# The key goes in on stdin, not on a command line, where `ps` shows it to other users
+sed 's/^/POSTKEEP_MASTER_KEY=/' master.key | fly secrets import -c deploy/fly/fly.toml
 fly deploy --config deploy/fly/fly.toml
 ```
 
