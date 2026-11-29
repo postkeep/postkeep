@@ -15,6 +15,7 @@
 //   9. the generated regions (scripts/regions.ts) are current, and every /mcp address written as code is a known one
 //  10. the Claude plugin and Gemini extension manifests follow the skills, the address and src/data/clients.json
 //  11. the X-Ray's last box is the server's pinned answer, and its first box is what that answer says
+//  12. the default request body size in crates/server/src/app.rs is the one the configuration table, the tools pin and the docs state
 import { expect, test } from "bun:test";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
@@ -215,4 +216,15 @@ test("11. the X-Ray's last box is the server's pinned answer, and its first box 
     const said = m.returned.replace(/\\u\{([0-9a-f]+)\}/g, (_, hex: string) => String.fromCodePoint(parseInt(hex, 16)));
     expect(said.split("\n\n"), `${m.id}: the first box's lines`).toEqual(m.still);
   }
+});
+
+test("12. the default request body size in crates/server/src/app.rs is the one the configuration table, the tools pin and the docs state", () => {
+  const found = /DEFAULT_MAX_BODY_BYTES: usize = ([\d* ]+);/.exec(read("crates/server/src/app.rs"));
+  expect(found, "crates/server/src/app.rs must define DEFAULT_MAX_BODY_BYTES as a product of numbers").not.toBeNull();
+  const bytes = found![1]!.split("*").reduce((product, factor) => product * Number(factor), 1);
+  const mib = bytes / 1048576;
+  expect(read("docs/configuration.md"), "docs/configuration.md's POSTKEEP_MAX_BODY_BYTES default").toContain(`| \`POSTKEEP_MAX_BODY_BYTES\` | \`${bytes}\` |`);
+  expect(tools.find((x) => x.name === "send_message")!.inputSchema.properties.attachments!.description, "the tools pin's attachments description").toContain(`a ${mib} MiB call fits about ${mib * 0.75} MB`);
+  expect(read("docs/reference/tools.md"), "docs/reference/tools.md").toContain(`limited to ${mib} MiB, or about ${mib * 0.75} MB`);
+  expect(read("docs/security/threat-model.md"), "docs/security/threat-model.md").toContain(`${mib} MiB for MCP`);
 });

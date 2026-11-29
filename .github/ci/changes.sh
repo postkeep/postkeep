@@ -36,6 +36,8 @@ self_test() {
   check 'Rust source' 'true false true false'
   commit crates/mail/src/presets.rs
   check 'provider facts' 'true true true false'
+  commit crates/server/src/app.rs
+  check 'request limit facts' 'true true true false'
   commit crates/server/tests/pins/tools-list.json
   check 'tool pin' 'true true true true'
   commit crates/server/tests/fixtures/xray/visible.md

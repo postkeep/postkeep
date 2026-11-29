@@ -60,6 +60,10 @@ pub struct AppConfig {
     pub bucket: Option<Arc<dyn Bucket>>,
 }
 
+/// Default for [`RequestLimits::max_body_bytes`], and for the command line's
+/// `--max-body-bytes`.
+pub const DEFAULT_MAX_BODY_BYTES: usize = 1024 * 1024;
+
 /// Limits applied to every request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RequestLimits {
@@ -78,7 +82,7 @@ pub struct RequestLimits {
 impl Default for RequestLimits {
     fn default() -> Self {
         Self {
-            max_body_bytes: 1024 * 1024,
+            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             request_timeout: Duration::from_secs(120),
             max_concurrent_requests: 256,
             account_concurrency: 4,

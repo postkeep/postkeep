@@ -29,6 +29,7 @@ crates/server/tests/pins/skills-list.json
 crates/server/tests/pins/instructions.txt
 crates/server/tests/fixtures/xray/**
 crates/mail/src/presets.rs
+crates/server/src/app.rs
 .github/workflows/**
 .github/paths
 .github/ci/**

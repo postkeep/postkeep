@@ -205,7 +205,7 @@ pub struct ServeArgs {
     pub ip_backoff_max: u64,
 
     /// Largest accepted request body, in bytes.
-    #[arg(long, env = "POSTKEEP_MAX_BODY_BYTES", default_value_t = 1024 * 1024)]
+    #[arg(long, env = "POSTKEEP_MAX_BODY_BYTES", default_value_t = crate::app::DEFAULT_MAX_BODY_BYTES)]
     pub max_body_bytes: usize,
 
     /// Seconds a request may take before the server answers 503.
