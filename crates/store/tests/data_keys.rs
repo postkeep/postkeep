@@ -16,7 +16,7 @@ mod common;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use aes_gcm::aead::{Aead, Generate, KeyInit, Payload};
@@ -510,6 +510,14 @@ struct Warnings {
 
 impl Warnings {
     fn start() -> Self {
+        // With one dispatcher alive, a callsite's interest comes from the thread
+        // that reaches it first, and a test thread with no subscriber leaves it at
+        // "never". Two idle ones alive for the whole process make tracing ask every
+        // dispatcher, so no test's warnings are lost.
+        static OTHERS: OnceLock<[tracing::Dispatch; 2]> = OnceLock::new();
+        OTHERS.get_or_init(|| {
+            [(); 2].map(|()| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()))
+        });
         let lines = Arc::new(Mutex::new(Vec::new()));
         let guard = tracing::subscriber::set_default(Collect(lines.clone()));
         Self {
