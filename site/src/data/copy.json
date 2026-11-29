@@ -30,7 +30,7 @@
     },
     "meta.compare.description": {
       "n": "M9",
-      "text": "Run postkeep yourself, free under the MIT License, or, once it opens, let postkeep Cloud run it for you."
+      "text": "Run postkeep yourself, free under the MIT License, or let postkeep Cloud run it for you."
     },
     "meta.404.title": {
       "n": "M10",
@@ -765,8 +765,8 @@
     },
     "home.cloud.text": {
       "n": "H127",
-      "text": "The hosted service built on this server. It isn’t open yet.",
-      "mobile": "The hosted service. It isn’t open yet."
+      "text": "The hosted service built on this server.",
+      "mobile": "The hosted service."
     },
     "home.cloud.button": {
       "n": "H128",
@@ -1122,7 +1122,7 @@
     },
     "compare.cloud.tagline": {
       "n": "C11",
-      "text": "Hosted for you. It isn’t open yet."
+      "text": "Hosted for you."
     },
     "compare.cloud.good[0]": {
       "n": "C12",
