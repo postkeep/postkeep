@@ -17,6 +17,8 @@
 
 mod bucket;
 mod common;
+#[path = "common/dispatchers.rs"]
+mod dispatchers;
 
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -6309,21 +6311,11 @@ async fn outlook_refuses_an_upload_url_on_another_host() {
     }
 }
 
-/// As in `request_log.rs`, don't cache interest from a different test's
-/// dispatcher: two idle ones alive for the whole process make tracing ask
-/// every dispatcher, so no test's capture loses lines.
-fn ask_every_dispatcher() {
-    static OTHERS: std::sync::OnceLock<[tracing::Dispatch; 2]> = std::sync::OnceLock::new();
-    OTHERS.get_or_init(|| {
-        [(); 2].map(|()| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()))
-    });
-}
-
 #[tokio::test]
 async fn outlook_keeps_the_upload_token_out_of_errors_and_logs() {
     use std::io::{Read as _, Seek as _};
 
-    ask_every_dispatcher();
+    dispatchers::ask_every_dispatcher();
     for (status, meta) in [
         (403, json!({"code":"permission_denied","retryable":false})),
         (
@@ -6790,7 +6782,7 @@ async fn with_no_bucket_uploads_are_turned_off() {
 #[tokio::test]
 async fn a_bucket_that_fails_a_piece_ends_the_upload_and_logs_fixed_reasons_only() {
     use std::io::{Read as _, Seek as _};
-    ask_every_dispatcher();
+    dispatchers::ask_every_dispatcher();
     let (harness, token) = gmail_uploads().await;
     let mut log = tempfile::tempfile().unwrap();
     let writer = log.try_clone().unwrap();

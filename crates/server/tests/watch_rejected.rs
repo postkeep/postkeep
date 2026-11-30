@@ -5,6 +5,9 @@
 
 #![allow(clippy::unwrap_used, reason = "test helpers should fail loudly")]
 
+#[path = "common/dispatchers.rs"]
+mod dispatchers;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::time::{Duration, Instant};
@@ -119,6 +122,7 @@ impl Setup {
     /// that has been started, with a rejection of its password on record if
     /// `rejected`. The clock is paused when this returns.
     async fn new(script: Vec<Answer>, rejected: bool) -> (Self, Watchers) {
+        dispatchers::ask_every_dispatcher();
         let seen = Arc::<Seen>::default();
         let log = tracing_subscriber::registry().with(Decisions(Arc::clone(&seen)));
         let log = tracing::subscriber::set_default(log);

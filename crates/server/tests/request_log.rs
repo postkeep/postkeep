@@ -12,8 +12,11 @@
     reason = "test helpers should fail loudly"
 )]
 
+#[path = "common/dispatchers.rs"]
+mod dispatchers;
+
 use std::io::{self, Write};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
@@ -241,13 +244,7 @@ struct Capture {
 }
 
 fn capture() -> Capture {
-    // With one dispatcher alive, a callsite's interest comes from the thread
-    // that reaches it first; two idle ones alive for the whole process make
-    // tracing ask every dispatcher, so no test's capture loses lines.
-    static OTHERS: OnceLock<[tracing::Dispatch; 2]> = OnceLock::new();
-    OTHERS.get_or_init(|| {
-        [(); 2].map(|()| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()))
-    });
+    dispatchers::ask_every_dispatcher();
     let buf = Arc::new(Mutex::new(Vec::new()));
     let writer = Arc::clone(&buf);
     let subscriber = tracing_subscriber::fmt()
