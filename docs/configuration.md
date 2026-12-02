@@ -1,4 +1,5 @@
 # Configuration reference
+<!-- description: Set up postkeep with environment variables or command-line flags. Find settings for storage, mail providers, access and webhooks. -->
 
 Every setting is an environment variable. Each `serve` setting also has a
 flag with the same name in kebab case (`POSTKEEP_PUBLIC_URL` is

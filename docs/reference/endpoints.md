@@ -1,4 +1,5 @@
 # Endpoints
+<!-- description: Find the paths postkeep serves for MCP, OAuth, account pages, attachment uploads, health checks and provider notifications. -->
 
 The server serves these paths:
 

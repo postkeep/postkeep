@@ -1,4 +1,5 @@
 # Threat model
+<!-- description: See what postkeep protects, who it protects it from, and how it handles risks in sign-in, mailbox access, storage and webhook delivery. -->
 
 This describes what postkeep protects, from whom, and how. It covers the
 server in `crates/server`, the OAuth authorization server in `crates/auth`,

@@ -3,7 +3,8 @@
 // every ../docs/**/*.md except ../docs/assets/** becomes src/content/repo/<same path>.md (a folder's README.md
 // becomes its index.md), and that folder is emptied first. Edit docs/, never the output. For each file:
 // - title: the first line's "# " heading, removed from the body;
-// - description: the first sentence of the first paragraph that starts with a letter, "*" or a backtick (up to a
+// - description: a publishable `<!-- description: … -->` directly under the title, removed from the body;
+//   otherwise the first sentence of the first paragraph that starts with a letter, "*" or a backtick (up to a
 //   "." followed by a space, or the paragraph's end), with links as their text, backticks and "*" removed, and a
 //   final ":" as ".";
 // - links outside fenced code, resolved against the file's folder ("/x" against the repository's root), each to a
@@ -16,6 +17,7 @@
 // It stops, naming the file, on a missing title or description, a link to no file, or a "> [!" left over.
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, relative, resolve } from "node:path";
+import { markdownToMdast, type MdastNode } from "satteri";
 import { SITE } from "../src/lib/data";
 import { repoFile } from "../src/lib/links";
 
@@ -76,15 +78,29 @@ function description(file: string, body: string): string {
   return sentence;
 }
 
+const DESCRIPTION_COMMENT = /<!--\s*description\b/i;
+
+/** Recognize only Markdown's raw HTML, not comments shown as code examples. */
+function hasDescriptionComment(node: MdastNode): boolean {
+  return node.type === "html" ? DESCRIPTION_COMMENT.test(node.value)
+    : "children" in node && node.children.some(hasDescriptionComment);
+}
+
 function convert(file: string): string {
   const md = readFileSync(file, "utf8").replace(/^<!-- \/?generated(:\w+)? -->\n/gm, "");
   const head = /^# (.+)\n/.exec(md);
   if (!head) fail(file, 'no "# " title on its first line');
-  const body = outsideFences(md.slice(head[0].length).replace(/^\n+/, ""), (text) =>
-    asides(text).replace(/(\]\()([^)\s]+)\)/g, (_, open: string, target: string) => `${open}${link(file, target)})`),
+  const rest = md.slice(head[0].length);
+  const override = /^<!-- description: ([^<>\r\n]+) -->\r?\n/.exec(rest);
+  const summary = override?.[1]?.trim();
+  const source = rest.slice(override?.[0].length ?? 0).replace(/^\n+/, "");
+  if ((override && !summary) || (DESCRIPTION_COMMENT.test(source) && hasDescriptionComment(markdownToMdast(source))))
+    fail(file, 'expected one non-empty "<!-- description: … -->" directly under the title');
+  const body = outsideFences(source, (text) =>
+    asides(text).replace(/(\]\()([^)\s]+)\)/g, (_, open: string, target: string) => `${open}${link(file, target)}`),
   );
   if (body.replace(FENCE, "").includes("> [!")) fail(file, 'a "> [!" alert left over');
-  return `---\ntitle: ${JSON.stringify(head[1]!.trim())}\ndescription: ${JSON.stringify(description(file, body))}\n---\n\n${body}`;
+  return `---\ntitle: ${JSON.stringify(head[1]!.trim())}\ndescription: ${JSON.stringify(summary ?? description(file, body))}\n---\n\n${body}`;
 }
 
 rmSync(OUT, { recursive: true, force: true });

@@ -2,6 +2,7 @@
   "about": "The site's settings: the origin, the title formats, where links go, and the few words outside the copy deck (src/data/copy.json). See the README.",
   "origin": "https://postkeep.dev",
   "name": "postkeep",
+  "twitter": "@postkeepai",
   "title": "{page} · postkeep",
   "docsTitle": "{page} · postkeep docs",
   "ogImage": "/assets/og-postkeep-dev-1200x630.png",

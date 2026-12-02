@@ -1,4 +1,5 @@
 # Security review: Outlook and Gmail support, October 2026
+<!-- description: Read the October 2026 security review of Microsoft and Google sign-in, Outlook and Gmail mailbox access, and new-mail notifications. -->
 
 This review covers what Phase 2 added: sign-in with Microsoft and Google,
 the Microsoft Graph and Gmail mailboxes, Graph change notifications, Gmail

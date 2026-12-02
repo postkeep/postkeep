@@ -173,6 +173,8 @@ edit its source (`site/src/data/clients.json`, `docs/deployment.md` or
 `docs/reference/tools.md`), then run `bun run regions` in `site/`.
 `bun run check` fails when a region is stale.
 
+For a public docs page whose first sentence does not work as a summary, put `<!-- description: … -->` directly under its title.
+
 ### Integration tests
 
 `crates/mail/tests/greenmail.rs` runs against a local

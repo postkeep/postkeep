@@ -1,4 +1,5 @@
 # Embedding postkeep
+<!-- description: Run postkeep as a Rust library in your own binary. Add pages, tools, tenants, caller checks or usage limits, or share one database across processes. -->
 
 postkeep is also a Rust library: your own binary can run the server with
 additions, such as pages, its own way of deciding who an MCP caller is,

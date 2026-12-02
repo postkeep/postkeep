@@ -19,6 +19,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import { CSP_HEADER, CSP_META, HEADERS } from "../src/lib/csp";
 import { EMAIL } from "../src/lib/highlight";
+import { decodeHtmlCharRefs } from "../scripts/check-content";
 import copy from "../src/data/copy.json";
 import own from "../src/data/site.json";
 
@@ -65,12 +66,13 @@ interface Page {
   inline: string[];
   title: string;
   meta: Record<string, string>;
+  descriptions: number;
   canonical: string | null;
   noindex: boolean;
 }
 
 async function read(file: string): Promise<Page> {
-  const page: Page = { file: relative(DIST, file), path: pathOf(file), csp: [], referrer: [], ids: new Set(), loads: [], links: [], inline: [], title: "", meta: {}, canonical: null, noindex: false };
+  const page: Page = { file: relative(DIST, file), path: pathOf(file), csp: [], referrer: [], ids: new Set(), loads: [], links: [], inline: [], title: "", meta: {}, descriptions: 0, canonical: null, noindex: false };
   let inScript = false;
   let inTitle = false;
   await new HTMLRewriter()
@@ -90,6 +92,7 @@ async function read(file: string): Promise<Page> {
         if (el.getAttribute("http-equiv")?.toLowerCase() === "content-security-policy") page.csp.push(el.getAttribute("content") ?? "");
         if (el.getAttribute("name")?.toLowerCase() === "referrer") page.referrer.push(el.getAttribute("content") ?? "");
         const key = el.getAttribute("property") ?? el.getAttribute("name");
+        if (el.getAttribute("name") === "description") page.descriptions++;
         if (key) page.meta[key] = el.getAttribute("content") ?? "";
         if (key === "robots" && /noindex/.test(el.getAttribute("content") ?? "")) page.noindex = true;
       },
@@ -227,7 +230,9 @@ for (const p of pages) {
     if (!docs && p.path !== "/404.html" && p.meta["og:title"] !== p.title) fail(`${p.file}: og:title differs from the title`);
   }
   if (p.meta["og:site_name"] !== own.name) fail(`${p.file}: og:site_name is "${p.meta["og:site_name"] ?? ""}"`);
-  if (!p.meta["description"]) fail(`${p.file}: no meta description`);
+  const length = [...decodeHtmlCharRefs(p.meta["description"] ?? "").trim()].length;
+  if (p.descriptions !== 1 || length < 70 || length > 160) fail(`${p.file}: expected one description of 70–160 characters (found ${p.descriptions}, last length ${length})`);
+  if (p.meta["twitter:site"] !== own.twitter) fail(`${p.file}: twitter:site is not ${own.twitter}`);
   if (!p.meta["og:image"]?.startsWith(own.origin)) fail(`${p.file}: og:image is not on ${own.origin}`);
   if (p.noindex) {
     if (p.canonical) fail(`${p.file}: noindex page has a canonical URL`);

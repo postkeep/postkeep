@@ -1,4 +1,5 @@
 # Gmail
+<!-- description: Connect Gmail to postkeep with a Google app password over IMAP and SMTP, or set up Sign in with Google to use the Gmail API. -->
 
 postkeep connects a Gmail account in one of two ways:
 

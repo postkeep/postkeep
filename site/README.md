@@ -35,6 +35,10 @@ scripts disabled, downloads the artifact, and repeats the static check. Only the
 Wrangler step receives Cloudflare credentials. It deploys the artifact to the Pages project
 named by the `CLOUDFLARE_PAGES_PROJECT` variable.
 
+In the `postkeep.dev` zone, redirect www to the apex using a Cloudflare Single Redirect with custom filter
+`(http.host eq "www.postkeep.dev")` and Dynamic target `concat("https://postkeep.dev", http.request.uri.path)`.
+Use status `301`, turn on **Preserve query string**, and keep the `www` record proxied. The rule is separate from the deploy and does not match the apex.
+
 The build writes `dist/_headers` (the CSP and the other security headers, and long caching for `/_astro/`
 and `/fonts/`), `dist/sitemap.xml` (every page that is not `noindex`) and `dist/robots.txt`. Pages are
 directories (`/docs/webhooks/` is `docs/webhooks/index.html`); the host serves `404.html` with status 404

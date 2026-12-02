@@ -236,7 +236,7 @@ function fromNumericReference(cp: number): string {
 }
 
 /** One HTML parse of character references. Does not decode twice (`&amp;amp;` stays `&amp;`). */
-function decodeHtmlCharRefs(input: string): string {
+export function decodeHtmlCharRefs(input: string): string {
   return input.replace(CHAR_REF, (match, hex: string | undefined, dec: string | undefined, name: string | undefined) => {
     if (typeof hex === 'string') return fromNumericReference(parseCodePoint(hex, 16));
     if (typeof dec === 'string') return fromNumericReference(parseCodePoint(dec, 10));
@@ -284,68 +284,70 @@ function walk(dir: string): string[] {
   return out;
 }
 
-const forbidden = new Set<string>([...FORBIDDEN_TOKEN_SHA256, ...extraForbiddenDigests()]);
+if (import.meta.main) {
+  const forbidden = new Set<string>([...FORBIDDEN_TOKEN_SHA256, ...extraForbiddenDigests()]);
 
-/** Replace a token whose digest is forbidden. The marker is the digest prefix, not the token. */
-function redact(text: string): string {
-  return text.replace(/[\p{L}\p{N}]+/gu, (token) => {
-    const digest = sha256Hex(token.normalize('NFKC').toLowerCase());
-    if (!forbidden.has(digest)) return token;
-    return `[redacted:${digest.slice(0, 12)}]`;
-  });
-}
+  /** Replace a token whose digest is forbidden. The marker is the digest prefix, not the token. */
+  function redact(text: string): string {
+    return text.replace(/[\p{L}\p{N}]+/gu, (token) => {
+      const digest = sha256Hex(token.normalize('NFKC').toLowerCase());
+      if (!forbidden.has(digest)) return token;
+      return `[redacted:${digest.slice(0, 12)}]`;
+    });
+  }
 
-function emit(level: 'log' | 'warn' | 'error', line: string): void {
-  const safe = redact(line);
-  if (level === 'error') console.error(safe);
-  else if (level === 'warn') console.warn(safe);
-  else console.log(safe);
-}
+  function emit(level: 'log' | 'warn' | 'error', line: string): void {
+    const safe = redact(line);
+    if (level === 'error') console.error(safe);
+    else if (level === 'warn') console.warn(safe);
+    else console.log(safe);
+  }
 
-const files = walk(dist);
-let failed = false;
-const warnings: string[] = [];
-const seen = new Set<string>();
+  const files = walk(dist);
+  let failed = false;
+  const warnings: string[] = [];
+  const seen = new Set<string>();
 
-for (const file of files) {
-  const html = fs.readFileSync(file, 'utf8');
-  const rel = path.relative(dist, file);
-  for (const token of tokensOf(html)) {
-    const digest = sha256Hex(token);
-    if (forbidden.has(digest)) {
-      emit('error', `FAIL ${rel}: forbidden token ${digest.slice(0, 12)}`);
+  for (const file of files) {
+    const html = fs.readFileSync(file, 'utf8');
+    const rel = path.relative(dist, file);
+    for (const token of tokensOf(html)) {
+      const digest = sha256Hex(token);
+      if (forbidden.has(digest)) {
+        emit('error', `FAIL ${rel}: forbidden token ${digest.slice(0, 12)}`);
+        failed = true;
+      }
+    }
+    if (html.includes('MIT OR Apache')) {
+      emit('error', `FAIL ${rel}: contains MIT OR Apache`);
       failed = true;
     }
-  }
-  if (html.includes('MIT OR Apache')) {
-    emit('error', `FAIL ${rel}: contains MIT OR Apache`);
-    failed = true;
-  }
-  if (html.includes('Claude·ChatGPT') || html.includes('ChatGPTGrok') || /[A-Za-z]·[A-Za-z]/.test(html)) {
-    const sample = html.match(/[A-Za-z]·[A-Za-z]|Claude·ChatGPT|ChatGPTGrok/)?.[0];
-    emit('error', `FAIL ${rel}: glued separator ${sample ?? ''}`);
-    failed = true;
-  }
-
-  for (const match of html.matchAll(/\shref="([^"]*)"/g)) {
-    const href = match[1] ?? '';
-    if (!href || href.startsWith('#') || /^(https?:|mailto:)/.test(href)) continue;
-    if (href.startsWith(base + '/') || href === base) {
-      const rest = href.slice(base.length).split('#')[0] ?? '/';
-      const local = rest.endsWith('/') ? path.join(dist, rest, 'index.html') : path.join(dist, rest);
-      if (!fs.existsSync(local)) warnings.push(`${rel}: missing ${href}`);
-      continue;
+    if (html.includes('Claude·ChatGPT') || html.includes('ChatGPTGrok') || /[A-Za-z]·[A-Za-z]/.test(html)) {
+      const sample = html.match(/[A-Za-z]·[A-Za-z]|Claude·ChatGPT|ChatGPTGrok/)?.[0];
+      emit('error', `FAIL ${rel}: glued separator ${sample ?? ''}`);
+      failed = true;
     }
-    if (href.startsWith('/')) warnings.push(`${rel}: absolute href outside base ${href}`);
-    else warnings.push(`${rel}: relative href ${href}`);
+
+    for (const match of html.matchAll(/\shref="([^"]*)"/g)) {
+      const href = match[1] ?? '';
+      if (!href || href.startsWith('#') || /^(https?:|mailto:)/.test(href)) continue;
+      if (href.startsWith(base + '/') || href === base) {
+        const rest = href.slice(base.length).split('#')[0] ?? '/';
+        const local = rest.endsWith('/') ? path.join(dist, rest, 'index.html') : path.join(dist, rest);
+        if (!fs.existsSync(local)) warnings.push(`${rel}: missing ${href}`);
+        continue;
+      }
+      if (href.startsWith('/')) warnings.push(`${rel}: absolute href outside base ${href}`);
+      else warnings.push(`${rel}: relative href ${href}`);
+    }
   }
-}
 
-for (const warning of warnings) {
-  if (seen.has(warning)) continue;
-  seen.add(warning);
-  emit('warn', `WARN ${warning}`);
-}
+  for (const warning of warnings) {
+    if (seen.has(warning)) continue;
+    seen.add(warning);
+    emit('warn', `WARN ${warning}`);
+  }
 
-if (failed) process.exit(1);
-emit('log', `check-content: ok (${seen.size} warning${seen.size === 1 ? '' : 's'})`);
+  if (failed) process.exit(1);
+  emit('log', `check-content: ok (${seen.size} warning${seen.size === 1 ? '' : 's'})`);
+}

@@ -1,4 +1,5 @@
 # CLI
+<!-- description: Use the postkeep command line to run the server, make a master key, migrate storage, check its level or check server health. -->
 
 The `postkeep` binary has five subcommands.
 

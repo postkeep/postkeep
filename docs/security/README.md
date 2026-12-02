@@ -1,4 +1,5 @@
 # Security
+<!-- description: See how postkeep protects mailbox sign-ins, tokens and other stored data, and how to report a security problem privately. -->
 
 How postkeep protects what it stores, and how to report a problem.
 

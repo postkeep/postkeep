@@ -1,6 +1,6 @@
 ---
 title: Privacy on postkeep.dev
-description: What this site keeps, and who runs it.
+description: What postkeep.dev keeps when you visit, how your browser saves a theme, and who runs the site.
 ---
 
 **Effective date: November 28, 2026**

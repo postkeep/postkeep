@@ -19,6 +19,7 @@
 import { expect, test } from "bun:test";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
+import { decodeHtmlCharRefs } from "../scripts/check-content";
 import { FILES, render } from "../scripts/regions";
 import clients from "../src/data/clients.json";
 import { items, slot, snippet, t } from "../src/lib/copy";
@@ -230,4 +231,10 @@ test("12. the default request body size in crates/server/src/app.rs is the one t
   expect(tools.find((x) => x.name === "send_message")!.inputSchema.properties.attachments!.description, "the tools pin's attachments description").toContain(`a ${mib} MiB call fits about ${mib * 0.75} MB`);
   expect(read("docs/reference/tools.md"), "docs/reference/tools.md").toContain(`limited to ${mib} MiB, or about ${mib * 0.75} MB`);
   expect(read("docs/security/threat-model.md"), "docs/security/threat-model.md").toContain(`${mib} MiB for MCP`);
+});
+
+test("description limits count the decoded characters", () => {
+  const escaped = Bun.escapeHTML(`${"a".repeat(67)} &`);
+  expect(escaped.length).toBeGreaterThanOrEqual(70);
+  expect([...decodeHtmlCharRefs(escaped)]).toHaveLength(69);
 });
