@@ -444,6 +444,11 @@ errors into tool errors.
   any write. A call that stopped before it answered ends `Failed`, and its
   tool may have done its work. A call whose client went away, or whose
   request timed out, runs on to its end, which the hook then hears.
+  For a move, flag change or delete, `CallEnd::changes` can report
+  `postkeep_auth::Changes::Preview` for a dry run. For a real run,
+  `Changes::Exact(n)` repeats the tool answer's `counts.changed`, including
+  zero, unless the answer reports a failed or unverified write. This is
+  the tool's count, not independent proof of each change at the provider.
 - Delete an account the way the account page does. First await
   `AuthState::before_account_deleted` for it, while its tokens can still
   be read: before `Store::delete_account`, and before

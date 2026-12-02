@@ -104,7 +104,7 @@ pub use hosts::{AllowedHosts, RequestHost};
 pub use sign_in::{CallbackPage, InvalidRequestPage, SignInFuture, SignInHook, SignInRequest};
 pub use state::{AccountListener, AuthState, DeletionFuture, DeletionListener};
 pub use usage::{
-    CallEnd, CeilingsFuture, DEFAULT_MAX_FILTER_RULES, HoldFuture, NewMailbox, Outbox,
+    CallEnd, CeilingsFuture, Changes, DEFAULT_MAX_FILTER_RULES, HoldFuture, NewMailbox, Outbox,
     OutboxCeilings, Outcome, Sending, UsageHook, filter_rule_limit,
 };
 pub use verifier::{CredentialVerifier, MailVerifier, VerifyError, VerifyFuture};

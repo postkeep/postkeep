@@ -28,7 +28,7 @@ use axum::http::Method;
 use axum::http::request::Parts;
 use axum::middleware::Next;
 use axum::response::Response;
-use postkeep_auth::Authenticated;
+use postkeep_auth::{Authenticated, Changes};
 use rmcp::ErrorData;
 use rmcp::model::CallToolResponse;
 use tracing::{Instrument as _, Span};
@@ -50,6 +50,8 @@ struct Noted {
     held: OnceLock<()>,
     /// How many messages a search matched.
     found: OnceLock<usize>,
+    /// What a call to move, flag or delete messages changed.
+    changes: OnceLock<Changes>,
 }
 
 /// Runs the request inside its span, and writes its line and counts it once
@@ -72,6 +74,7 @@ pub async fn log(State(metrics): State<Metrics>, mut request: Request, next: Nex
         send_refused: OnceLock::new(),
         held: OnceLock::new(),
         found: OnceLock::new(),
+        changes: OnceLock::new(),
     }));
     request.extensions_mut().insert(note.clone());
     let response = next.run(request).instrument(span).await;
@@ -162,6 +165,16 @@ impl Note {
     /// How many messages a search matched, once it answered.
     pub fn found_total(&self) -> Option<usize> {
         self.0.found.get().copied()
+    }
+
+    /// Notes a preview or confirmed count of changed messages.
+    pub fn set_changes(&self, changes: Changes) {
+        let _ = self.0.changes.set(changes);
+    }
+
+    /// What the call to move, flag or delete messages changed, once it answered.
+    pub fn changes(&self) -> Option<Changes> {
+        self.0.changes.get().copied()
     }
 
     /// Notes how the tool call was answered.

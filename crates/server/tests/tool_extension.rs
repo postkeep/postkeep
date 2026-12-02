@@ -30,14 +30,16 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use http_body_util::BodyExt;
 use postkeep::app::{self, AppConfig, Extensions};
+use postkeep::mailbox::id::imap_id;
 use postkeep::tools::{
     ExtensionCall, GET_MAILBOX_CAPABILITIES, SkillDocument, ToolExtension, ToolFuture,
     WebhookProblem, WebhookProblemKind,
 };
 use postkeep_auth::{
-    AuthConfig, AuthState, Authenticated, BearerRequest, CallEnd, CeilingsFuture, CheckFuture,
-    CredentialVerifier, HoldFuture, Outbox, OutboxCeilings, PrincipalResolver, Refusal, Resolution,
-    ResolveFuture, Sending, ToolCall, ToolErrorCode, UnreadableRules, UsageHook, VerifyFuture,
+    AuthConfig, AuthState, Authenticated, BearerRequest, CallEnd, CeilingsFuture, Changes,
+    CheckFuture, CredentialVerifier, HoldFuture, Outbox, OutboxCeilings, PrincipalResolver,
+    Refusal, Resolution, ResolveFuture, Sending, ToolCall, ToolErrorCode, UnreadableRules,
+    UsageHook, VerifyFuture,
 };
 use postkeep_mail::{ImapServer, ImapServers};
 use postkeep_store::{
@@ -399,7 +401,12 @@ impl UsageHook for Usage {
             .found
             .map_or_else(String::new, |found| format!(" {found}"));
         let held = if end.held { " held" } else { "" };
-        let entry = format!("{} {:?}{found}{held}", call.name, end.outcome);
+        let changes = match end.changes {
+            Some(Changes::Preview) => " preview".to_owned(),
+            Some(Changes::Exact(changed)) => format!(" changed {changed}"),
+            _ => String::new(),
+        };
+        let entry = format!("{} {:?}{found}{held}{changes}", call.name, end.outcome);
         self.ends.lock().unwrap().push(entry);
     }
 
@@ -419,6 +426,7 @@ struct Harness {
     both: Router,
     tools: Arc<AccountTools>,
     usage: Arc<Usage>,
+    imap_mode: Arc<AtomicU8>,
     store: Store,
     a: AccountId,
     b: AccountId,
@@ -456,7 +464,8 @@ async fn harness_with_smtp(smtp: Option<u16>) -> Harness {
         .await
         .unwrap()
         .id;
-    let mut mail = scripted_mail(Arc::new(AtomicU8::new(ACCEPT)), Arc::default(), None).await;
+    let imap_mode = Arc::new(AtomicU8::new(ACCEPT));
+    let mut mail = scripted_mail(imap_mode.clone(), Arc::default(), None).await;
     if let Some(port) = smtp {
         mail.smtp.port = port;
     }
@@ -514,6 +523,7 @@ async fn harness_with_smtp(smtp: Option<u16>) -> Harness {
         both: build(Some(tools.clone()), Some(usage.clone())),
         tools,
         usage,
+        imap_mode,
         store,
         a,
         b,
@@ -1021,6 +1031,9 @@ async fn the_usage_hook_runs_before_every_tool_call() {
             call(&h.plain, key, tool, named).await,
             "{tool} ran as it does without the hook"
         );
+        if matches!(tool, "update_flags" | "move_message") {
+            assert_eq!(end, "Failed", "{tool}");
+        }
         let mut asked = vec![format!("usage {tool} {b} [{}]", keys.join(","))];
         match tool {
             "send_message" => asked.push(format!("send_message key:1 {b}")),
@@ -1492,6 +1505,30 @@ async fn ended(usage: &Usage) -> Vec<String> {
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(usage.ends(), Vec::<String>::new(), "after {ends:?}");
     ends
+}
+
+#[tokio::test]
+async fn the_usage_hook_hears_a_preview_and_an_exact_change() {
+    let h = harness().await;
+    h.imap_mode.store(imap::GMAIL, Ordering::SeqCst);
+    let ids = [1, 2].map(|uid| imap_id("All", uid, Some(1)));
+    for (destination, dry_run, expected) in [
+        ("Receipts", true, "move_message Done preview"),
+        ("Receipts", false, "move_message Done changed 1"),
+        ("Receipts", false, "move_message Done changed 0"),
+        ("INBOX", true, "move_message Done preview"),
+        ("INBOX", false, "move_message Done"),
+    ] {
+        call(
+            &h.limited,
+            "search-key",
+            "move_message",
+            json!({ "ids": ids, "destination": destination, "dry_run": dry_run }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(h.usage.ends(), [expected]);
+    }
 }
 
 #[tokio::test]

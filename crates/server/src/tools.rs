@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 
 use axum::http::request::Parts;
 use postkeep_auth::{
-    Authenticated, CallEnd, Outbox, Outcome, Refusal, Sending, ToolCall, ToolErrorCode,
+    Authenticated, CallEnd, Changes, Outbox, Outcome, Refusal, Sending, ToolCall, ToolErrorCode,
     UnreadableRules, UsageHook, filter_rule_limit, unreadable_rules,
 };
 use postkeep_mail::invisible::{email_address, senders, visible};
@@ -490,8 +490,9 @@ impl MailTools {
     /// The same tools asking `hook` before every call and every message
     /// they send, and telling it how each call it allowed ended; see
     /// [`UsageHook::before_call`], [`UsageHook::before_send`] and
-    /// [`UsageHook::after_call`]. A refused message and a search's count
-    /// reach `after_call` through the request log of [`crate::app::router`].
+    /// [`UsageHook::after_call`]. Message refusals, holds, search counts
+    /// and change results reach `after_call` through the request log of
+    /// [`crate::app::router`].
     #[must_use]
     pub fn with_usage_hook(self, hook: Arc<dyn UsageHook>) -> Self {
         let mut context = Arc::unwrap_or_clone(self.context);
@@ -1929,6 +1930,16 @@ impl Counts {
             }
         }
         counts
+    }
+}
+
+const fn changes_of(dry_run: bool, counts: Counts, uncertain: bool) -> Option<Changes> {
+    if dry_run {
+        Some(Changes::Preview)
+    } else if counts.failed == 0 && !uncertain {
+        Some(Changes::Exact(counts.changed))
+    } else {
+        None
     }
 }
 
@@ -3767,6 +3778,24 @@ impl MailTools {
         change: Change,
         permanent: bool,
     ) -> Result<ChangeOutput, ToolError> {
+        let dry_run = params.dry_run;
+        let (answer, uncertain) = self.apply(parts, params, change, permanent).await?;
+        if let Some(changes) = changes_of(dry_run, answer.counts, uncertain)
+            && let Some(note) = Note::of(Some(parts))
+        {
+            note.set_changes(changes);
+        }
+        Ok(answer)
+    }
+
+    /// Answers the call and says whether any change was acknowledged but unverified.
+    async fn apply(
+        &self,
+        parts: &Parts,
+        params: ActionParams,
+        change: Change,
+        permanent: bool,
+    ) -> Result<(ChangeOutput, bool), ToolError> {
         let ActionInputs {
             mut ids,
             selection,
@@ -3787,7 +3816,7 @@ impl MailTools {
                 .map_err(mailbox_error)?
             {
                 Selected::Done(result) => {
-                    return Ok(ChangeOutput::sentence(result, Counts::default()));
+                    return Ok((ChangeOutput::sentence(result, Counts::default()), false));
                 }
                 Selected::Matches {
                     ids: selected,
@@ -3796,7 +3825,7 @@ impl MailTools {
                 } => {
                     ids = selected;
                     if ids.is_empty() {
-                        return Ok(empty_selection(left_out));
+                        return Ok((empty_selection(left_out), false));
                     }
                     (Some(more), left_out)
                 }
@@ -3806,13 +3835,14 @@ impl MailTools {
         };
         if permanent {
             let id = mailbox.delete(&ids[0]).await.map_err(mailbox_error)?;
-            return Ok(ChangeOutput::sentence(
+            let output = ChangeOutput::sentence(
                 format!("permanently deleted message {id}"),
                 Counts {
                     changed: 1,
                     ..Counts::default()
                 },
-            ));
+            );
+            return Ok((output, false));
         }
         let ids_from = if more.is_some() {
             IdsFrom::Selection
@@ -3823,7 +3853,11 @@ impl MailTools {
             .apply(&ids, ids_from, &change, mode, deadline)
             .await
             .map_err(mailbox_error)?;
-        summary(outcomes, &change, mode, bulk, list_all, more, left_out)
+        let uncertain = outcomes
+            .iter()
+            .any(|out| out.status == Status::Ok && out.reason == ALREADY_UNSEEN);
+        let output = summary(outcomes, &change, mode, bulk, list_all, more, left_out)?;
+        Ok((output, uncertain))
     }
 
     fn extension_caller<'a>(
@@ -4153,8 +4187,8 @@ impl MailTools {
 
 /// Tells the usage hook how a call its checks allowed ended, exactly once:
 /// when the call answers, or when it is dropped before that, which counts as
-/// failed. The refused message and the search's count come from the
-/// request's [`Note`].
+/// failed. Message refusals, holds, search counts and change results
+/// come from the request's [`Note`].
 struct CallEnded {
     usage: Arc<dyn UsageHook>,
     note: Option<Note>,
@@ -4190,6 +4224,11 @@ impl Drop for CallEnded {
         }
         if let Some(found) = note.and_then(Note::found_total) {
             end = end.with_found(found);
+        }
+        if outcome == Outcome::Done
+            && let Some(changes) = note.and_then(Note::changes)
+        {
+            end = end.with_changes(changes);
         }
         let call = ToolCall::new(&self.name, &self.caller)
             .with_read_only(self.read_only)
@@ -4951,6 +4990,33 @@ mod tests {
             single_summary(&out(), &change).unwrap(),
             format!("moved message id to INBOX; its new id is new; {caveat}")
         );
+    }
+
+    #[test]
+    fn changes_are_exact_only_when_no_write_failed() {
+        use super::{Changes, Counts, changes_of};
+
+        for (dry_run, uncertain, changed, already, failed, expected) in [
+            (true, false, 2, 0, 1, Some(Changes::Preview)),
+            (true, true, 2, 0, 0, Some(Changes::Preview)),
+            (false, false, 2, 0, 0, Some(Changes::Exact(2))),
+            (false, false, 0, 2, 0, Some(Changes::Exact(0))),
+            (false, false, 1, 0, 1, None),
+            (false, false, 0, 0, 2, None),
+            (false, true, 2, 0, 0, None),
+        ] {
+            let counts = Counts {
+                changed,
+                already,
+                failed,
+                ..Counts::default()
+            };
+            assert_eq!(
+                changes_of(dry_run, counts, uncertain),
+                expected,
+                "dry_run={dry_run}, uncertain={uncertain}, {counts:?}"
+            );
+        }
     }
 
     fn mix_outcome(i: usize, kind: super::OutcomeKind) -> super::ChangeOutcome {

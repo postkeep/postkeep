@@ -141,6 +141,10 @@ pub struct CallEnd {
     pub found: Option<usize>,
     /// The call held a message without sending it.
     pub held: bool,
+    /// A dry run or the answer's change count for `move_message`,
+    /// `update_flags` or `delete_message`. `None` for other tools, failed
+    /// calls, or real runs with a failed or unverified write.
+    pub changes: Option<Changes>,
 }
 
 impl CallEnd {
@@ -151,6 +155,7 @@ impl CallEnd {
             outcome,
             found: None,
             held: false,
+            changes: None,
         }
     }
 
@@ -167,6 +172,26 @@ impl CallEnd {
         self.found = Some(found);
         self
     }
+
+    /// The same end with a dry-run marker or the tool's change count.
+    #[must_use]
+    pub const fn with_changes(mut self, changes: Changes) -> Self {
+        self.changes = Some(changes);
+        self
+    }
+}
+
+/// What a call to move, flag or delete messages reports about its changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Changes {
+    /// A dry run: it said what would change and changed nothing.
+    Preview,
+    /// The number of messages the tool's answer counted as changed.
+    ///
+    /// The answer reports no failed or unverified writes. The count does
+    /// not independently verify each change at the provider.
+    Exact(usize),
 }
 
 /// How many filter rules count for a mailbox unless the operator or the usage
@@ -248,9 +273,12 @@ pub trait UsageHook: Send + Sync + 'static {
     /// many messages it matched ([`CallEnd::found`]). The server learns of
     /// a refused message and of the count through its request log, which
     /// its router and `ServerBuilder` install. A call that held a message
-    /// ends `Done` with [`CallEnd::held`], also through that log. Without
-    /// it, a refused message ends `Failed`, a search gives no count and
-    /// a held call has no held mark.
+    /// ends `Done` with [`CallEnd::held`], also through that log. A move,
+    /// flag change or delete can report a dry run or the change count from
+    /// the tool's answer ([`CallEnd::changes`]). [`Changes::Exact`] is absent
+    /// when the answer reports a failed or unverified write.
+    /// Without the log, a refused message ends `Failed`, and search counts,
+    /// held marks and change results are absent.
     ///
     /// A call that stops before it answers, such as one whose tool panics
     /// or that the server drops as it shuts down, also ends `Failed`, and
