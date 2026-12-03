@@ -253,6 +253,18 @@ for (const u of listed) if (!indexed.has(u)) fail(`sitemap.xml: lists ${u}, whic
 const robots = existsSync(join(DIST, "robots.txt")) ? readFileSync(join(DIST, "robots.txt"), "utf8") : "";
 if (!robots.includes(`Sitemap: ${new URL("/sitemap.xml", own.origin).href}`)) fail("robots.txt: no Sitemap line");
 
+const llmsFile = join(DIST, "llms.txt");
+const llms = existsSync(llmsFile) ? readFileSync(llmsFile, "utf8") : "";
+if (!/^# \S.*\n\n> \S.*\n/.test(llms)) fail("llms.txt: missing file, title or summary");
+const entries = llms.split(/^ {0,3}## \S.*$/m).slice(1).flatMap((section) => section.split("\n")).map((line) => line.trim()).filter(Boolean);
+if (!entries.length) fail("llms.txt: missing link sections");
+for (const line of entries) {
+  const href = /^(?:[-+*]|\d+[.)])[ \t]+\[[^\]]+\]\((https:\/\/[^\s)]+)\)(?:: \S.*)?$/.exec(line)?.[1];
+  if (!href || !URL.canParse(href)) { fail(`llms.txt: invalid link entry: ${line}`); continue; }
+  const url = new URL(href);
+  if (url.origin === own.origin && !indexed.has(url.href)) fail(`llms.txt: ${href} is not an indexed page`);
+}
+
 // ------------------------------------------------------------------ email addresses, which Cloudflare hides unless email_off
 const alone = new RegExp(`^${EMAIL.source}$`);
 let addresses = 0;
