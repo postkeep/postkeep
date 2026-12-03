@@ -482,7 +482,7 @@
     },
     "home.tools.title": {
       "n": "H69",
-      "text": "Nineteen tools, for your mail"
+      "text": "Twenty tools, for your mail"
     },
     "home.tools.lead": {
       "n": "H70",
@@ -674,6 +674,15 @@
     "home.tools[18].desc": {
       "n": "H210",
       "text": "Shows this mailbox’s provider, protocol, supported operations, search rules, attachment limits and webhook availability."
+    },
+    "home.tools[19].name": {
+      "n": "H211",
+      "kind": "code",
+      "text": "send_messages"
+    },
+    "home.tools[19].desc": {
+      "n": "H212",
+      "text": "Sends up to 20 new plain-text emails in order, each to its own recipients. Stops at the first one not sent."
     },
     "home.tools.after": {
       "n": "H99",

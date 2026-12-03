@@ -9,6 +9,7 @@ What each tool does, the parameters it takes, and how the providers differ.
 | `get_message` | Reads one message: headers, the body as Markdown by default (links and images as references, never loaded) or plain text, and the attachment list with ids; `body_format: "text"` omits HTML link destinations and images, and `body_format: "html"` gives the raw HTML when present. It stays unread. |
 | `download_attachment` | Downloads one attachment of a message: images as images, text as text, other files as base64, or any file as base64 with `base64: true`, up to 3 MiB. It stays unread. |
 | `send_message` | Sends a new plain-text email with any attachments or forwards a message with its attachments. Saves a copy to Sent by default. |
+| `send_messages` | Sends up to 20 new plain-text emails in order, each to its own recipients. Stops at the first one not sent. |
 | `reply_to_message` | Replies, or replies to all, with any attachments, and keeps the thread together. |
 | `create_draft` | Saves a new draft or threaded reply, with any attachments, to the Drafts folder without sending it. |
 | `update_flags` | Marks a message read or unread, flagged or unflagged. |
@@ -42,7 +43,7 @@ can be checked.
 
 Read-only tools carry `readOnlyHint: true`. Every tool declares
 `destructiveHint`. The tools marked `destructiveHint: true` are
-`send_message`, `reply_to_message`, `delete_message`, `set_webhook_enabled`,
+`send_message`, `send_messages`, `reply_to_message`, `delete_message`, `set_webhook_enabled`,
 `set_webhook_outbox_limits` and `remove_webhook_filter`. Sends cannot be
 taken back. `update_flags` and `move_message` are not marked destructive:
 they change or move a message without losing it. Turning a webhook back on
@@ -88,15 +89,15 @@ Error results omit `structuredContent` and `_meta`. The codes are:
 
 Only `rate_limited`, `provider_unavailable`, `timeout` and `busy` have
 `retryable: true`. Wait `retry_after_seconds` when present (an integer from
-0 to 86,400). Retrying the operation is not replaying its one-shot inputs:
-if the message says the `hold_id` was used or uploads were consumed, start
-without that hold or upload the files again.
+0 to 86,400). After a definite failure, if the answer says the `hold_id` was
+used or uploads were consumed, a retry needs a new hold or new uploads.
+A missing hold or upload does not prove that an earlier send failed.
 
 `submission_uncertain` always includes `outcome_uncertain: true`, is never
 retryable, and has no delay. Unconfirmed writes tell you to check the change
-or draft instead of suggesting an automatic retry. Check Sent, Drafts or the
-affected folder before deciding whether to try again, even if the message
-also says that a hold or upload was used.
+or draft instead of suggesting an automatic retry. For sends, tell the user
+it may have been sent and don't send it again unless they then ask. It can
+be missing from Sent even when it was sent.
 
 ## Many messages in one call
 
@@ -277,6 +278,20 @@ PNG, JPEG, GIF and WebP images come as image content. Text comes without the cha
 | `attachments` | Files to attach. Give each file a name, a MIME type (e.g. application/pdf) and either base64 content, UTF-8 text, or the upload_id from upload_attachment for a file you send yourself. By default a 1 MiB call fits about 0.75 MB of file data in base64, before other arguments; base64 adds a third. Sent means the provider took the message; a recipient's server can still bounce a large or blocked file. |
 | `save_to_sent` | Save a copy in the Sent folder (default true). Ignored where the mail server saves sent mail itself (Gmail and Outlook). |
 
+## `send_messages`
+
+| Parameter | Meaning |
+| --- | --- |
+| `hold_id` | Only where the user confirms every send: the hold_id of a held answer, to send that message once the user has seen it and said yes to it; a request to send it is not a yes. Pass it with exactly the same other arguments as the call that held it. |
+| `messages` | The messages, 1 to 20, sent in this order. |
+| `save_to_sent` | Save a copy in the Sent folder (default true). Ignored where the mail server saves sent mail itself (Gmail and Outlook). |
+
+Each message has `to`, `subject` and `body`, with optional `cc` and `bcc`, as in `send_message`. The batch is for individual mail, not newsletters or marketing. For attachments, a forward or a reply, use the single-message tools. Every message is checked before any can go.
+
+Where the user confirms every send, the answer has `result`, `hold_id`, `expires_at` and `next`, but no `messages`. Show every message, including Cc and Bcc, and confirm the batch with the same arguments and its `hold_id` only after the user's yes.
+
+Otherwise, `result` sums up what happened and `messages` has one entry per input, in order: `sent` with `message_id` and `sent_copy`, `failed` or `uncertain` with a `reason`, or `not_reached` for an untried message. Only retry `not_reached` entries when the answer invites it. If there's no answer, some or all messages may have been sent, even if missing from Sent; don't resend them unless the user asks after being told this.
+
 ## `reply_to_message`
 
 | Parameter | Meaning |
@@ -291,9 +306,9 @@ PNG, JPEG, GIF and WebP images come as image content. Text comes without the cha
 | `reply_all` | Reply to all recipients instead of only the sender. Refused when the message's To or Cc does not read as addresses, each alone or after a name: name the recipients in `to` instead. |
 | `save_to_sent` | Save a copy in the Sent folder (default true). Ignored where the mail server saves sent mail itself (Gmail and Outlook). |
 
-Both send tools return `status: "sent"` with `message_id` and `sent_copy`, or, where the user confirms every send, `status: "held"` with `hold_id`, `expires_at` (RFC 3339) and `next`, and send nothing. The model passes that handle back with exactly the same arguments, only after the user has seen this exact message or reply, its recipients, whole body and each attachment by name and size, and said yes to it; a request to send it is not a yes. Keep the app's own confirmation prompt on.
+The single-message send tools return `status: "sent"` with `message_id` and `sent_copy`, or, where the user confirms every send, `status: "held"` with `hold_id`, `expires_at` (RFC 3339) and `next`, and send nothing. The model passes that handle back with exactly the same arguments, only after the user has seen this exact message or reply, its recipients, whole body and each attachment by name and size, and said yes to it; a request to send it is not a yes. Keep the app's own confirmation prompt on.
 
-Holds expire and are capped per caller and mailbox. A missing, used, expired or wrong-app handle is refused; changed arguments are refused without using up the hold. Call without `hold_id` to hold a changed message, which needs its own yes. Too many waiting holds are refused until one is used or expires. A refusal or failure after a matching take uses the hold up: hold the message again before retrying.
+Holds expire and are capped per caller and mailbox. A missing, used, expired or wrong-app handle is refused; changed arguments are refused without using up the hold. Call without `hold_id` to hold a changed message, which needs its own yes. Too many waiting holds are refused until one is used or expires. A refusal or failure after a matching take uses the hold up. If a hold is missing or the send is uncertain, tell the user an earlier try may have sent it. Don’t hold or send it again unless they ask after you tell them.
 
 ## `create_draft`
 
@@ -355,7 +370,7 @@ postkeep carries all the files or refuses the message.
 `sent` means the provider took it, not that it was delivered: the recipient's
 server can still bounce a large or blocked file. If the provider did not answer
 a send or returned an HTTP server error (5xx), the message may have been sent.
-Check Sent before trying again, but no copy there does not prove it was not sent.
+Don't send it again unless the user, told this, asks you to: it can be missing from Sent even when it was sent.
 The `download_attachment` limit stays at 3 MiB per file; use `send_message` with
 `forward` to send a larger file on without downloading it.
 
@@ -369,8 +384,8 @@ originals and the memory used by concurrent forwards. If it is busy with
 other large messages, retry in a minute. Outlook forwards its own copy
 and checks that the draft carries all of the original's files.
 
-If the confirming call ends before its answer, check Sent before trying
-again. If it used up the hold, a retry needs a new hold.
+If the confirming call ends before its answer, the forward may have gone
+even if it isn't in Sent. Tell the user before asking about sending it again.
 
 ### Uploads
 
@@ -389,9 +404,11 @@ curl --fail-with-body -sS -T '/path/report.pdf' -H 'Authorization: Bearer <token
 - The token takes one file. If the `PUT` fails once the file has started, get
   a new upload.
 - An upload goes on one message. The first try to send it or save it as a
-  draft uses it up, even one that fails: for several files, a retry, or the
-  same file on another message, get one upload each. If the send failed after
-  that point, its answer says so: upload the file again.
+  draft uses it up, even if that try fails. Get one upload per file per
+  message. If an upload is missing or used up, an earlier send may have
+  used it and the message may have gone. Upload again for a message you
+  know wasn't sent, or to resend only if the user asks after being told
+  the message may already have gone.
 - An upload not used ends with its hour. A used or ended upload's pieces are
   then deleted in the background, with no deadline.
 - A `201` means postkeep stored the file, not that a provider will take it.

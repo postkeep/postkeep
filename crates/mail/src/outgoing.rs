@@ -32,6 +32,25 @@ pub struct OutgoingMessage {
     pub attachments: Vec<OutgoingAttachment>,
 }
 
+impl OutgoingMessage {
+    /// Checks the recipients and subject before the message can be held or built.
+    ///
+    /// # Errors
+    /// Returns an error for missing or invalid recipients, or a line break in
+    /// the subject or a recipient's display name.
+    pub fn check(&self) -> Result<()> {
+        if self.to.is_empty() && self.cc.is_empty() && self.bcc.is_empty() {
+            return Err(Error::invalid("a message needs at least one recipient"));
+        }
+        reject_line_breaks("subject", &self.subject)?;
+        self.to
+            .iter()
+            .chain(&self.cc)
+            .chain(&self.bcc)
+            .try_for_each(|addr| mailbox(addr).map(drop))
+    }
+}
+
 /// The content of a reply. The subject, the threading headers and, unless
 /// `to` names them, the recipients are derived from the original message.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -217,10 +236,7 @@ pub fn build_with(
     threading: Option<&Threading>,
     keep_bcc: bool,
 ) -> Result<lettre::Message> {
-    if message.to.is_empty() && message.cc.is_empty() && message.bcc.is_empty() {
-        return Err(Error::invalid("a message needs at least one recipient"));
-    }
-    reject_line_breaks("subject", &message.subject)?;
+    message.check()?;
     let mut builder = lettre::Message::builder()
         .from(mailbox(from)?)
         .subject(message.subject.as_str())
@@ -851,12 +867,17 @@ mod tests {
             subject: "Hi\r\nBcc: evil@example.com".to_owned(),
             ..OutgoingMessage::default()
         };
+        assert!(message.check().is_err());
         assert!(build(&from, &message, "x@icloud.com", None).is_err());
         message.subject = "Hi".to_owned();
         message.to = vec![EmailAddress::with_name("Bob\r\nX: y", "bob@example.com")];
+        assert!(message.check().is_err());
         assert!(build(&from, &message, "x@icloud.com", None).is_err());
         message.to.clear();
+        assert!(message.check().is_err());
         assert!(build(&from, &message, "x@icloud.com", None).is_err());
+        message.bcc.push(EmailAddress::new("bob@example.com"));
+        assert!(message.check().is_ok());
     }
 
     #[test]

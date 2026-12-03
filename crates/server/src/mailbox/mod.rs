@@ -11,6 +11,7 @@ pub mod graph;
 pub mod id;
 pub mod selection;
 
+use std::borrow::Cow;
 use std::time::Instant;
 
 use postkeep_auth::ToolErrorCode;
@@ -24,6 +25,8 @@ use postkeep_store::{AccountId, Provider, Store, StoreError};
 use postkeep_upstream::{ApiError, http::HttpError};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use tokio::sync::SemaphorePermit;
+use tokio_util::sync::CancellationToken;
 
 use self::selection::SearchSelection;
 
@@ -412,7 +415,18 @@ fn unanswered(error: &ApiError) -> bool {
 }
 
 const TOO_LARGE_TO_FORWARD: &str = "the message to forward is too large for postkeep to read";
-pub(crate) const MAY_HAVE_BEEN_SENT: &str = "The message may have been sent. Check Sent before trying again, but no copy there does not prove it was not sent.";
+macro_rules! send_again_only {
+    () => {
+        "unless the user, told this, asks you to"
+    };
+}
+pub(crate) use send_again_only;
+
+pub(crate) const MAY_HAVE_BEEN_SENT: &str = concat!(
+    "The message may have been sent. Don't send it again ",
+    send_again_only!(),
+    ": it can be missing from Sent even when it was sent."
+);
 pub(crate) const DRAFT_UNCONFIRMED: &str =
     "The provider did not confirm the draft. Check Drafts before trying again.";
 
@@ -1252,11 +1266,31 @@ impl Mailbox {
         message: &OutgoingMessage,
         options: SendOptions,
     ) -> MailboxResult<SentMessage> {
-        match self {
-            Self::Imap(imap) => imap.count_send(imap.client.send(message, options).await),
-            Self::Graph(graph) => graph.send(message, options).await,
-            Self::Gmail(gmail) => gmail.send(message, options).await,
-        }
+        self.send_with_cancel(
+            Cow::Borrowed(message),
+            options,
+            CancellationToken::new(),
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn send_with_cancel(
+        &self,
+        message: Cow<'_, OutgoingMessage>,
+        options: SendOptions,
+        cancel: CancellationToken,
+        room: Option<SemaphorePermit<'static>>,
+    ) -> MailboxResult<SentMessage> {
+        let sent = match self {
+            Self::Imap(imap) => imap.count_send(imap.client.send(&message, options).await),
+            Self::Graph(graph) => {
+                return graph.send_with_cancel(message, options, cancel, room).await;
+            }
+            Self::Gmail(gmail) => gmail.send(&message, options).await,
+        };
+        drop(room);
+        sent
     }
 
     /// Replies to a message.

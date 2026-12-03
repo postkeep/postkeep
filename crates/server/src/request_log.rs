@@ -20,6 +20,7 @@
 //!   it runs carries its `request_id`, also with `postkeep::request_log=off`
 //!   or a `warn` filter.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
@@ -52,6 +53,7 @@ struct Noted {
     found: OnceLock<usize>,
     /// What a call to move, flag or delete messages changed.
     changes: OnceLock<Changes>,
+    sent: OnceLock<AtomicUsize>,
 }
 
 /// Runs the request inside its span, and writes its line and counts it once
@@ -66,16 +68,7 @@ pub async fn log(State(metrics): State<Metrics>, mut request: Request, next: Nex
         .map(|path| path.as_str().to_owned());
     let span =
         tracing::error_span!(target: "postkeep::request", "request", request_id = id.as_str());
-    let note = Note(Arc::new(Noted {
-        span: span.clone(),
-        caller: Mutex::new(None),
-        tool: OnceLock::new(),
-        outcome: OnceLock::new(),
-        send_refused: OnceLock::new(),
-        held: OnceLock::new(),
-        found: OnceLock::new(),
-        changes: OnceLock::new(),
-    }));
+    let note = Note::new(span.clone());
     request.extensions_mut().insert(note.clone());
     let response = next.run(request).instrument(span).await;
     let elapsed = start.elapsed();
@@ -116,6 +109,20 @@ pub async fn note_caller(request: Request, next: Next) -> Response {
 }
 
 impl Note {
+    pub(crate) fn new(span: Span) -> Self {
+        Self(Arc::new(Noted {
+            span,
+            caller: Mutex::new(None),
+            tool: OnceLock::new(),
+            outcome: OnceLock::new(),
+            send_refused: OnceLock::new(),
+            held: OnceLock::new(),
+            found: OnceLock::new(),
+            changes: OnceLock::new(),
+            sent: OnceLock::new(),
+        }))
+    }
+
     /// Records the caller's principal and tenant together.
     pub fn caller(&self, caller: &Authenticated) {
         *self.0.caller.lock().unwrap_or_else(PoisonError::into_inner) =
@@ -175,6 +182,23 @@ impl Note {
     /// What the call to move, flag or delete messages changed, once it answered.
     pub fn changes(&self) -> Option<Changes> {
         self.0.changes.get().copied()
+    }
+
+    /// Starts a batch send, with none yet confirmed sent.
+    pub(crate) fn start_sends(&self) {
+        let _ = self.0.sent.set(AtomicUsize::new(0));
+    }
+
+    /// Counts one more confirmed send in the batch.
+    pub(crate) fn add_send(&self) {
+        if let Some(sent) = self.0.sent.get() {
+            sent.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// The confirmed send count, present only once a batch starts execution.
+    pub(crate) fn sent(&self) -> Option<usize> {
+        self.0.sent.get().map(|sent| sent.load(Ordering::Relaxed))
     }
 
     /// Notes how the tool call was answered.

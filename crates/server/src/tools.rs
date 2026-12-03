@@ -65,9 +65,9 @@ use crate::bucket::Bucket;
 use crate::mailbox::id::IMAP_PREFIX;
 use crate::mailbox::selection::{MAILBOX_REFUSAL, REFUSAL, SearchSelection};
 use crate::mailbox::{
-    ALREADY_UNSEEN, Change, Criteria, IdsFrom, Mailbox, MailboxCapabilities, MailboxError, Mode,
-    NOTHING_LEFT, Outcome as ChangeOutcome, SEARCH_TIME_EXHAUSTED, Selected, Selector,
-    ServerFeatures, Status, Summary, TIME_EXHAUSTED, account_store_code,
+    ALREADY_UNSEEN, Change, Criteria, IdsFrom, MAY_HAVE_BEEN_SENT, Mailbox, MailboxCapabilities,
+    MailboxError, Mode, NOTHING_LEFT, Outcome as ChangeOutcome, SEARCH_TIME_EXHAUSTED, Selected,
+    Selector, ServerFeatures, Status, Summary, TIME_EXHAUSTED, account_store_code, send_again_only,
 };
 use crate::metrics::Metrics;
 use crate::pool::{Fingerprint, ImapPool};
@@ -105,6 +105,20 @@ macro_rules! dry_run_doc {
         "Say what would change, and change nothing."
     };
 }
+macro_rules! message_docs {
+    () => {
+        macro_rules! to_doc { () => { "Recipients, as `alice@example.com` or `Alice <alice@example.com>`." }; }
+        macro_rules! cc_doc { () => { "Carbon-copy recipients." }; }
+        macro_rules! bcc_doc { () => { "Blind carbon-copy recipients." }; }
+        macro_rules! subject_doc { () => { "Subject line." }; }
+        macro_rules! body_doc { () => { "Plain-text body." }; }
+        macro_rules! save_to_sent_doc { () => { "Save a copy in the Sent folder (default true). Ignored where the mail\nserver saves sent mail itself (Gmail and Outlook)." }; }
+        macro_rules! message_id_doc { () => { "Message-ID of the sent message." }; }
+        macro_rules! sent_copy_doc { () => { "What happened with the copy in the Sent folder." }; }
+        macro_rules! reason_doc { () => { "Why, in words to relay." }; }
+    };
+}
+message_docs!();
 macro_rules! most_ids {
     ($count:literal) => {
         /// Gmail's batchModify limit; also the limit advertised by the tools.
@@ -157,8 +171,8 @@ mod skills;
 pub use attachments::{DownloadAttachmentParams, NewAttachment};
 pub(crate) use attachments::{FileDigest, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS};
 use attachments::{
-    MAX_ATTACHMENT_MIB, NewAttachmentWire, Uploads, caller, files_line, files_named, owner,
-    read_attachments, split, uploads_end, with_files,
+    MAX_ATTACHMENT_MIB, NewAttachmentWire, UploadUse, Uploads, caller, files_line, files_named,
+    owner, read_attachments, split, uploads_end, with_files,
 };
 pub use error::ToolError;
 pub use extension::{
@@ -182,11 +196,25 @@ fn hold_ttl(ends: Option<i64>) -> Duration {
 }
 /// Soft cap of unexpired holds per caller and mailbox.
 const MOST_HELD: i64 = 20;
+/// Most messages in one batch send.
+const MOST_MESSAGES: usize = 20;
 const NOT_A_YES: &str = "a request to send it is not a yes";
 const NOT_A_DELETE_YES: &str = "a request to delete is not a yes";
-const AFTER_TAKE: &str = "This hold is used up: to try again, call the tool without hold_id.";
+const FRESH_SEND_YES: &str = "Don't send it again on the user's earlier yes: tell the user it may \
+    have been sent, and hold it again only if they ask after that; a yes given before this answer doesn't cover it.";
+const AFTER_TAKE: &str = " This hold is used up: to try again, call the tool without hold_id.";
 const DELETE_LISTING_TIMEOUT: &str = "Not deleted: searching took all the time, so the hold stays: \
     call again with the same hold_id.";
+
+/// A routed call with a nonblank `hold_id`, known before preparing its inputs.
+#[derive(Clone, Copy)]
+struct Confirming;
+
+enum HoldQuestions {
+    None,
+    Call,
+    Messages(Vec<serde_json::Value>),
+}
 
 #[derive(Clone, Copy)]
 enum HoldWords {
@@ -203,6 +231,12 @@ impl HoldWords {
     }
 
     fn missing(self) -> String {
+        if matches!(self, Self::Send) {
+            return format!(
+                "Not sent by this call: no held message has this hold_id here. An earlier call with it \
+                    may have sent it already, or the hold expired or came from another mailbox or app. {FRESH_SEND_YES}"
+            );
+        }
         let (prefix, noun, done, _) = self.words();
         format!(
             "{prefix}: no held {noun} has this hold_id here. It may have been {done} already, \
@@ -310,17 +344,21 @@ fn next_step(
     expires_at: &str,
     files: &[FileDigest<'_>],
     forwarded: Option<&forward::Forwarded>,
+    messages: Option<usize>,
 ) -> String {
-    let (message, shown) = if tool == "reply_to_message" {
-        (
-            "reply",
-            "this reply as you sent it: whom it answers, as get_message shows them, and its whole body",
-        )
-    } else {
-        (
-            "message",
-            "this message as you sent it, with its recipients, subject and whole body",
-        )
+    let (show, exact, them, change) = match (messages, tool) {
+        (Some(n), _) => (
+            format!("each of these {n} messages as you sent it, with its recipients (Cc and Bcc too), subject and whole body"),
+            "these messages", "them", "messages",
+        ),
+        (None, "reply_to_message") => (
+            "this reply as you sent it: whom it answers, as get_message shows them, and its whole body".to_owned(),
+            "this reply", "it", "message",
+        ),
+        _ => (
+            "this message as you sent it, with its recipients, subject and whole body".to_owned(),
+            "this message", "it", "message",
+        ),
     };
     let files = if files.is_empty() {
         String::new()
@@ -347,10 +385,10 @@ fn next_step(
         )
     });
     format!(
-        "Not sent: the user confirms every send. Show the user {shown}{files}{original}, and ask whether to send \
-        it, unless they have already seen exactly this {message} and said yes to it; {NOT_A_YES}. \
+        "Not sent: the user confirms every send. Show the user {show}{files}{original}, and ask whether to send \
+        {them}, unless they have already seen exactly {exact} and said yes to {them}; {NOT_A_YES}. \
         Only after their yes, call {tool} again with exactly the same arguments and hold_id \
-        \"{id}\". To change the message, call {tool} without hold_id: the new version is held and \
+        \"{id}\". To change the {change}, call {tool} without hold_id: the new version is held and \
         needs its own yes. This hold ends at {expires_at}."
     )
 }
@@ -787,9 +825,7 @@ fn plain_message(
         html_body: None,
         attachments,
     };
-    if message.to.is_empty() && message.cc.is_empty() && message.bcc.is_empty() {
-        return Err(invalid_input("at least one recipient is required"));
-    }
+    message.check().map_err(mail_error)?;
     Ok((message, uploads))
 }
 
@@ -1330,17 +1366,17 @@ pub struct SendParams {
     #[serde(default)]
     #[schemars(description = HoldWords::Send.handle_description())]
     pub hold_id: Option<String>,
-    /// Recipients, as `alice@example.com` or `Alice <alice@example.com>`.
+    #[doc = to_doc!()]
     pub to: Vec<String>,
-    /// Carbon-copy recipients.
+    #[doc = cc_doc!()]
     #[serde(default)]
     pub cc: Vec<String>,
-    /// Blind carbon-copy recipients.
+    #[doc = bcc_doc!()]
     #[serde(default)]
     pub bcc: Vec<String>,
-    /// Subject line.
+    #[doc = subject_doc!()]
     pub subject: String,
-    /// Plain-text body.
+    #[doc = body_doc!()]
     pub body: String,
     /// Message id from `search_messages` to forward with its files. Requires `to`; use `Fwd: ` and the original subject.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1353,10 +1389,44 @@ pub struct SendParams {
     )]
     #[schemars(with = "Vec<NewAttachmentWire>", length(max = MAX_ATTACHMENTS))]
     pub attachments: Vec<NewAttachment>,
-    /// Save a copy in the Sent folder (default true). Ignored where the mail
-    /// server saves sent mail itself (Gmail and Outlook).
+    #[doc = save_to_sent_doc!()]
     #[serde(default)]
     pub save_to_sent: Option<bool>,
+}
+
+/// Parameters for `send_messages`.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SendMessagesParams {
+    /// The handle of a held send.
+    #[serde(default)]
+    #[schemars(description = HoldWords::Send.handle_description())]
+    pub hold_id: Option<String>,
+    /// The messages, sent in this order.
+    #[schemars(length(min = 1, max = MOST_MESSAGES))]
+    #[schemars(description = format!("The messages, 1 to {MOST_MESSAGES}, sent in this order."))]
+    pub messages: Vec<NewMessage>,
+    #[doc = save_to_sent_doc!()]
+    #[serde(default)]
+    pub save_to_sent: Option<bool>,
+}
+
+/// One new plain-text message in a batch.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NewMessage {
+    #[doc = to_doc!()]
+    pub to: Vec<String>,
+    #[doc = cc_doc!()]
+    #[serde(default)]
+    pub cc: Vec<String>,
+    #[doc = bcc_doc!()]
+    #[serde(default)]
+    pub bcc: Vec<String>,
+    #[doc = subject_doc!()]
+    pub subject: String,
+    #[doc = body_doc!()]
+    pub body: String,
 }
 
 /// Parameters for `create_draft`.
@@ -1370,19 +1440,19 @@ pub struct CreateDraftParams {
     /// With `id`: reply to all recipients instead of only the sender.
     #[serde(default)]
     pub reply_all: bool,
-    /// Recipients, as `alice@example.com` or `Alice <alice@example.com>`.
+    #[doc = to_doc!()]
     #[serde(default)]
     pub to: Vec<String>,
-    /// Carbon-copy recipients.
+    #[doc = cc_doc!()]
     #[serde(default)]
     pub cc: Vec<String>,
-    /// Blind carbon-copy recipients.
+    #[doc = bcc_doc!()]
     #[serde(default)]
     pub bcc: Vec<String>,
-    /// Subject line.
+    #[doc = subject_doc!()]
     #[serde(default)]
     pub subject: String,
-    /// Plain-text body.
+    #[doc = body_doc!()]
     #[serde(default)]
     pub body: String,
     #[doc = attachments_doc!()]
@@ -1433,8 +1503,7 @@ pub struct ReplyParams {
     /// instead.
     #[serde(default)]
     pub reply_all: bool,
-    /// Save a copy in the Sent folder (default true). Ignored where the mail
-    /// server saves sent mail itself (Gmail and Outlook).
+    #[doc = save_to_sent_doc!()]
     #[serde(default)]
     pub save_to_sent: Option<bool>,
 }
@@ -1890,15 +1959,86 @@ pub enum SendStatus {
 pub struct SendOutput {
     /// Whether the message was sent or held for the user's yes.
     pub status: SendStatus,
-    /// Message-ID of the sent message.
+    #[doc = message_id_doc!()]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message_id: Option<String>,
-    /// What happened with the copy in the Sent folder.
+    #[doc = sent_copy_doc!()]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sent_copy: Option<String>,
     /// Confirmation details, present only on a held answer.
     #[serde(flatten)]
     pub hold: Hold,
+}
+
+/// Result of `send_messages`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SendMessagesOutput {
+    /// What happened in the batch.
+    pub result: String,
+    /// Each message's outcome, in input order; absent while held.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub messages: Vec<MessageResult>,
+    /// Confirmation details, present only on a held answer.
+    #[serde(flatten)]
+    pub hold: Hold,
+}
+
+/// What happened to one message in a batch.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct MessageResult {
+    /// Outcome.
+    pub status: MessageStatus,
+    #[doc = message_id_doc!()]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    #[doc = sent_copy_doc!()]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sent_copy: Option<String>,
+    #[doc = reason_doc!()]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// The outcome of one message in a batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageStatus {
+    /// The provider took it.
+    Sent,
+    /// Not sent; see reason.
+    Failed,
+    /// It may have gone; see reason.
+    Uncertain,
+    /// Never tried.
+    NotReached,
+}
+
+impl SendMessagesOutput {
+    fn held(hold: Hold) -> Self {
+        Self {
+            result: "held for the user's yes; nothing sent".to_owned(),
+            messages: Vec::new(),
+            hold,
+        }
+    }
+}
+
+impl MessageResult {
+    const fn empty(status: MessageStatus) -> Self {
+        Self {
+            status,
+            message_id: None,
+            sent_copy: None,
+            reason: None,
+        }
+    }
+
+    fn failed(error: &ToolError) -> Self {
+        Self {
+            reason: Some(error.message().to_owned()),
+            ..Self::empty(MessageStatus::Failed)
+        }
+    }
 }
 
 /// Confirmation details shared by tools that can hold a call.
@@ -1926,6 +2066,15 @@ impl Hold {
 }
 
 impl SendOutput {
+    const fn held(hold: Hold) -> Self {
+        Self {
+            status: SendStatus::Held,
+            message_id: None,
+            sent_copy: None,
+            hold,
+        }
+    }
+
     fn sent(sent: SentMessage) -> Self {
         Self {
             status: SendStatus::Sent,
@@ -2159,7 +2308,7 @@ pub struct ChangeGroup {
     /// Outcome.
     #[schemars(description = "")]
     pub status: OutcomeKind,
-    /// Why, in words to relay.
+    #[doc = reason_doc!()]
     pub reason: String,
     #[expect(
         clippy::doc_markdown,
@@ -2282,6 +2431,164 @@ fn single_summary(out: &ChangeOutcome, change: &Change) -> Result<String, ToolEr
         text
     };
     Ok(result)
+}
+
+#[derive(Clone, Copy)]
+enum SendStop {
+    Cancelled,
+    Deadline,
+}
+
+async fn send_each<M, A, O, D>(
+    outgoing: Vec<OutgoingMessage>,
+    note: Option<&Note>,
+    deadline: tokio::time::Instant,
+    cancel: &CancellationToken,
+    mut admit: impl FnMut(usize) -> A + Send,
+    open: impl Fn() -> O + Send + Sync,
+    mut dispatch: impl FnMut(Arc<M>, OutgoingMessage) -> D + Send,
+) -> SendMessagesOutput
+where
+    M: Send + Sync,
+    A: Future<Output = Result<(), ToolError>> + Send,
+    O: Future<Output = Result<M, ToolError>> + Send,
+    D: Future<Output = Result<SentMessage, ToolError>> + Send,
+{
+    if let Some(note) = note {
+        note.start_sends();
+    }
+    let interrupted = || {
+        if cancel.is_cancelled() {
+            Some(SendStop::Cancelled)
+        } else if tokio::time::Instant::now() >= deadline {
+            Some(SendStop::Deadline)
+        } else {
+            None
+        }
+    };
+    let n = outgoing.len();
+    let mut entries = Vec::with_capacity(n);
+    let mut sent = 0;
+    let mailbox = tokio::sync::OnceCell::new();
+    let mut stop = None;
+    for message in outgoing {
+        if let Some(why) = interrupted() {
+            stop = Some(why);
+            break;
+        }
+        if let Err(error) = admit(sent).await {
+            entries.push(MessageResult::failed(&error));
+            break;
+        }
+        if let Some(why) = interrupted() {
+            stop = Some(why);
+            break;
+        }
+        let mailbox = match mailbox
+            .get_or_try_init(|| async { open().await.map(Arc::new) })
+            .await
+        {
+            Ok(mailbox) => mailbox,
+            Err(error) => {
+                entries.push(MessageResult::failed(&error));
+                break;
+            }
+        };
+        // Opening the first mailbox can also take time. A send once started is awaited.
+        if let Some(why) = interrupted() {
+            stop = Some(why);
+            break;
+        }
+        match dispatch(Arc::clone(mailbox), message).await {
+            Ok(message) => {
+                if let Some(note) = note {
+                    note.add_send();
+                }
+                sent += 1;
+                entries.push(MessageResult {
+                    message_id: Some(message.message_id),
+                    sent_copy: Some(describe_sent_copy(message.sent_copy)),
+                    ..MessageResult::empty(MessageStatus::Sent)
+                });
+            }
+            Err(error) => {
+                entries.push(if error.code().outcome_uncertain() {
+                    MessageResult {
+                        reason: Some(MAY_HAVE_BEEN_SENT.to_owned()),
+                        ..MessageResult::empty(MessageStatus::Uncertain)
+                    }
+                } else {
+                    MessageResult::failed(&error)
+                });
+                break;
+            }
+        }
+    }
+    let not_reached = n - entries.len();
+    let stopped = entries.get(sent);
+    let status = stopped.map(|entry| entry.status);
+    let stop = if cancel.is_cancelled() {
+        Some(SendStop::Cancelled)
+    } else {
+        stop
+    };
+    let result = send_result(n, sent, stopped, not_reached, stop);
+    tracing::info!(
+        sent,
+        failed = usize::from(status == Some(MessageStatus::Failed)),
+        uncertain = usize::from(status == Some(MessageStatus::Uncertain)),
+        not_reached,
+        "finished sending messages"
+    );
+    entries.resize_with(n, || MessageResult::empty(MessageStatus::NotReached));
+    SendMessagesOutput {
+        result,
+        messages: entries,
+        hold: Hold::default(),
+    }
+}
+
+fn send_result(
+    n: usize,
+    sent: usize,
+    stopped: Option<&MessageResult>,
+    left: usize,
+    stop: Option<SendStop>,
+) -> String {
+    if sent == n {
+        return format!("{n} messages sent");
+    }
+    let mut result = format!("{sent} of {n} messages sent");
+    if let Some(entry) = stopped {
+        let i = sent + 1;
+        let failed = if entry.status == MessageStatus::Uncertain {
+            format!(
+                "message {i} may have been sent: don't send it again {}",
+                send_again_only!()
+            )
+        } else {
+            format!(
+                "message {i} failed: {}",
+                entry.reason.as_deref().unwrap_or_default()
+            )
+        };
+        result.push_str("; ");
+        result.push_str(&failed);
+    }
+    if left > 0 {
+        let tail = match stop {
+            Some(SendStop::Cancelled) => {
+                format!("the call was cancelled, so the last {left} weren't tried")
+            }
+            Some(SendStop::Deadline) => {
+                format!("the last {left} weren't tried in time: call again with only them")
+            }
+            None => format!("the last {left} weren't tried: call again with only them"),
+        };
+        result.push_str("; ");
+        result.push_str(&tail);
+    }
+    result
 }
 
 fn change_groups(
@@ -2935,11 +3242,17 @@ impl MailTools {
         cancel: CancellationToken,
     ) -> Result<Json<SendOutput>, ToolError> {
         let parts = &parts;
-        self.resolve(parts, &mut params.attachments).await?;
+        self.resolve(parts, &mut params.attachments, UploadUse::Send)
+            .await?;
         let files = files_line(&params.attachments);
         let ttl = hold_ttl(uploads_end(&params.attachments));
-        Box::pin(
-            self.hold_step(parts, "send_message", params, ttl, async |params| {
+        Box::pin(self.hold_step(
+            parts,
+            "send_message",
+            params,
+            ttl,
+            SendOutput::held,
+            async |params| {
                 if params.forward.is_some() && params.to.is_empty() {
                     return Err(invalid_input(
                         "Not sent: a forward needs at least one to recipient.",
@@ -2953,9 +3266,7 @@ impl MailTools {
                     params.body,
                     params.attachments,
                 )?;
-                let options = SendOptions {
-                    save_to_sent: params.save_to_sent.unwrap_or(true),
-                };
+                let options = send_options(params.save_to_sent);
                 let selector = params.forward.map(|id| Selector {
                     id: Some(id),
                     ..Selector::default()
@@ -2985,13 +3296,16 @@ impl MailTools {
                 } else {
                     (None, None)
                 };
-                Ok((forwarded, async move {
+                Ok((forwarded, HoldQuestions::Call, async move {
+                    self.admit_send(parts, "send_message", None).await?;
                     let permit = match permit {
                         Some(permit) => Some(permit),
                         None => uploads.reserve().await?,
                     };
                     let bucket = self.context.bucket.as_deref();
-                    uploads.load(bucket, &mut message.attachments).await?;
+                    uploads
+                        .load(bucket, &mut message.attachments, UploadUse::Send)
+                        .await?;
                     let mailbox = match mailbox {
                         Some(mailbox) => mailbox,
                         None => self.mailbox(parts).await?,
@@ -3010,27 +3324,131 @@ impl MailTools {
                                     )
                                     .await
                             }
-                            (Mailbox::Graph(graph), None) => {
-                                graph
+                            (mailbox, _) => {
+                                mailbox
                                     .send_with_cancel(Cow::Owned(message), options, cancel, permit)
                                     .await
-                            }
-                            (mailbox, _) => {
-                                let sent = mailbox.send(&message, options).await;
-                                drop(permit);
-                                sent
                             }
                         }
                         .map_err(mailbox_error)
                     };
-                    let sent = self.using_uploads(parts, &uploads, send).await?;
+                    let sent = self
+                        .using_uploads(parts, &uploads, UploadUse::Send, send)
+                        .await?;
                     tracing::info!("message sent");
-                    Ok(sent)
+                    Ok(SendOutput::sent(sent))
                 }))
-            }),
-        )
+            },
+        ))
         .await
         .map_err(|error| with_files(error, &files))
+    }
+
+    /// Sends several new plain-text messages in order.
+    #[tool(
+        title = "Send messages",
+        description = format!("Send 1 to {MOST_MESSAGES} new plain-text emails from the user's address in one call, each written for its own recipients: individual mail, not newsletters or marketing. \
+                       For attachments, a forward or a reply, use send_message or reply_to_message. Confirm every message with the user first. \
+                       They go one at a time, in order, stopping at the first one not sent, and the answer gives each one's status; send again only those not_reached. \
+                       If a call gets no answer, some or all of its messages may have gone, even ones missing from Sent: don't send them again {}. \
+                       Where the user confirms every send, this answers with a hold_id and sends nothing: call again with the same arguments and its hold_id only after the user has seen each of these messages and said yes to them; {NOT_A_YES}.", send_again_only!()),
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
+    async fn send_messages(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(params): Parameters<SendMessagesParams>,
+        cancel: CancellationToken,
+    ) -> Result<Json<SendMessagesOutput>, ToolError> {
+        let parts = &parts;
+        Box::pin(self.hold_step(
+            parts,
+            "send_messages",
+            params,
+            HOLD_TTL,
+            SendMessagesOutput::held,
+            async |params| {
+                let n = params.messages.len();
+                if !(1..=MOST_MESSAGES).contains(&n) {
+                    return Err(invalid_input(format!(
+                        "messages must contain 1 to {MOST_MESSAGES} messages"
+                    )));
+                }
+                let mut questions = Vec::with_capacity(n);
+                let mut outgoing = Vec::with_capacity(n);
+                for (
+                    i,
+                    NewMessage {
+                        to,
+                        cc,
+                        bcc,
+                        subject,
+                        body,
+                    },
+                ) in params.messages.into_iter().enumerate()
+                {
+                    let single = SendParams {
+                        hold_id: None,
+                        to,
+                        cc,
+                        bcc,
+                        subject,
+                        body,
+                        forward: None,
+                        attachments: Vec::new(),
+                        save_to_sent: params.save_to_sent,
+                    };
+                    let mut args = serde_json::to_value(&single)
+                        .map_err(|_| invalid_input("could not read the message arguments"))?;
+                    if let Some(args) = args.as_object_mut() {
+                        args.remove("hold_id");
+                    }
+                    questions.push(args);
+                    let (message, _) = plain_message(
+                        &single.to,
+                        &single.cc,
+                        &single.bcc,
+                        single.subject,
+                        single.body,
+                        single.attachments,
+                    )
+                    .map_err(|error| {
+                        error.map_message(|message| format!("message {}: {message}", i + 1))
+                    })?;
+                    outgoing.push(message);
+                }
+                let options = send_options(params.save_to_sent);
+                Ok((None, HoldQuestions::Messages(questions), async move {
+                    let cancel = &cancel;
+                    Ok(send_each(
+                        outgoing,
+                        Note::of(Some(parts)).as_ref(),
+                        tokio::time::Instant::now() + TIME_BUDGET,
+                        cancel,
+                        |n| self.admit_send(parts, "send_message", Some(n)),
+                        || self.mailbox(parts),
+                        |mailbox: Arc<Mailbox>, message| async move {
+                            mailbox
+                                .send_with_cancel(
+                                    Cow::Owned(message),
+                                    options,
+                                    cancel.clone(),
+                                    None,
+                                )
+                                .await
+                                .map_err(mailbox_error)
+                        },
+                    )
+                    .await)
+                }))
+            },
+        ))
+        .await
     }
 
     /// Replies to a message.
@@ -3056,25 +3474,32 @@ impl MailTools {
         cancel: CancellationToken,
     ) -> Result<Json<SendOutput>, ToolError> {
         let parts = &parts;
-        self.resolve(parts, &mut params.attachments).await?;
+        self.resolve(parts, &mut params.attachments, UploadUse::Send)
+            .await?;
         let files = files_line(&params.attachments);
         let ttl = hold_ttl(uploads_end(&params.attachments));
-        Box::pin(
-            self.hold_step(parts, "reply_to_message", params, ttl, async |params| {
+        Box::pin(self.hold_step(
+            parts,
+            "reply_to_message",
+            params,
+            ttl,
+            SendOutput::held,
+            async |params| {
                 let (mut reply, uploads) = plain_reply(
                     params.body,
                     params.reply_all,
                     &params.to,
                     params.attachments,
                 )?;
-                let options = SendOptions {
-                    save_to_sent: params.save_to_sent.unwrap_or(true),
-                };
+                let options = send_options(params.save_to_sent);
                 let selector = selector!(params);
-                Ok((None, async move {
+                Ok((None, HoldQuestions::Call, async move {
+                    self.admit_send(parts, "reply_to_message", None).await?;
                     let permit = uploads.reserve().await?;
                     let bucket = self.context.bucket.as_deref();
-                    uploads.load(bucket, &mut reply.attachments).await?;
+                    uploads
+                        .load(bucket, &mut reply.attachments, UploadUse::Send)
+                        .await?;
                     let mailbox = self.mailbox(parts).await?;
                     let send = async move {
                         match mailbox {
@@ -3097,12 +3522,14 @@ impl MailTools {
                         }
                         .map_err(mailbox_error)
                     };
-                    let sent = self.using_uploads(parts, &uploads, send).await?;
+                    let sent = self
+                        .using_uploads(parts, &uploads, UploadUse::Send, send)
+                        .await?;
                     tracing::info!("reply sent");
-                    Ok(sent)
+                    Ok(SendOutput::sent(sent))
                 }))
-            }),
-        )
+            },
+        ))
         .await
         .map_err(|error| with_files(error, &files))
     }
@@ -3128,7 +3555,8 @@ impl MailTools {
         Parameters(mut params): Parameters<CreateDraftParams>,
         cancel: CancellationToken,
     ) -> Result<Json<CreateDraftOutput>, ToolError> {
-        self.resolve(&parts, &mut params.attachments).await?;
+        self.resolve(&parts, &mut params.attachments, UploadUse::Draft)
+            .await?;
         let files = files_line(&params.attachments);
         let bucket = self.context.bucket.as_deref();
         async {
@@ -3150,7 +3578,9 @@ impl MailTools {
                 };
                 let mailbox = self.mailbox(&parts).await?;
                 let permit = uploads.reserve().await?;
-                uploads.load(bucket, &mut reply.attachments).await?;
+                uploads
+                    .load(bucket, &mut reply.attachments, UploadUse::Draft)
+                    .await?;
                 let save = async move {
                     match mailbox {
                         Mailbox::Graph(graph) => {
@@ -3171,7 +3601,8 @@ impl MailTools {
                     }
                     .map_err(mailbox_error)
                 };
-                self.using_uploads(&parts, &uploads, save).await?
+                self.using_uploads(&parts, &uploads, UploadUse::Draft, save)
+                    .await?
             } else {
                 if params.reply_all {
                     return Err(invalid_input(
@@ -3188,7 +3619,9 @@ impl MailTools {
                 )?;
                 let mailbox = self.mailbox(&parts).await?;
                 let permit = uploads.reserve().await?;
-                uploads.load(bucket, &mut message.attachments).await?;
+                uploads
+                    .load(bucket, &mut message.attachments, UploadUse::Draft)
+                    .await?;
                 let save = async move {
                     match mailbox {
                         Mailbox::Graph(graph) => {
@@ -3204,7 +3637,8 @@ impl MailTools {
                     }
                     .map_err(mailbox_error)
                 };
-                self.using_uploads(&parts, &uploads, save).await?
+                self.using_uploads(&parts, &uploads, UploadUse::Draft, save)
+                    .await?
             };
             tracing::info!("draft saved");
             Ok(Json(saved))
@@ -3270,7 +3704,7 @@ impl MailTools {
         let inputs = action_params!(params).selectors(false)?;
         let refuse_trash = inputs.bulk
             && self
-                .asks_to_hold(&parts, "move_message", &arguments)
+                .asks_to_hold(&parts, "move_message", std::slice::from_ref(&arguments))
                 .await?;
         let change = Change::Move { name, refuse_trash };
         let targets = self.targets(&parts, inputs, &change, false).await?;
@@ -3305,9 +3739,20 @@ impl MailTools {
             .targets(&parts, inputs, &Change::Trash, permanent)
             .await?;
         let ids = delete_selection(targets.listed.as_ref(), confirms)?;
-        let ask = ask && !ids.is_some_and(<[_]>::is_empty);
+        let questions = if ask && !ids.is_some_and(<[_]>::is_empty) {
+            HoldQuestions::Call
+        } else {
+            HoldQuestions::None
+        };
         if let Some((id, expires_at)) = self
-            .hold(&parts, "delete_message", &mut arguments, ask, HOLD_TTL, ids)
+            .hold(
+                &parts,
+                "delete_message",
+                &mut arguments,
+                questions,
+                HOLD_TTL,
+                ids,
+            )
             .await?
         {
             let listed = match &targets.listed {
@@ -3330,7 +3775,7 @@ impl MailTools {
         let change = self
             .act(&parts, targets, Change::Trash, permanent, confirms)
             .await
-            .map_err(|error| after_take(error, confirms))?;
+            .map_err(|error| after_take(error, confirms, HoldWords::Delete))?;
         Ok(Json(DeleteOutput {
             change,
             hold: Hold::default(),
@@ -3971,9 +4416,27 @@ fn has_unversioned_delete_ids(arguments: &serde_json::Value) -> bool {
     })
 }
 
-fn after_take(error: ToolError, confirms: bool) -> ToolError {
-    if confirms {
-        with_files(error, &format!(" {AFTER_TAKE}"))
+fn send_options(save_to_sent: Option<bool>) -> SendOptions {
+    save_to_sent.map_or_else(SendOptions::default, |save_to_sent| SendOptions {
+        save_to_sent,
+    })
+}
+
+fn before_send_hold(error: ToolError) -> ToolError {
+    error.map_message(|message| {
+        format!(
+            "{message} An earlier call with this hold_id may have sent it already. {FRESH_SEND_YES}"
+        )
+    })
+}
+
+fn after_take(error: ToolError, confirms: bool, words: HoldWords) -> ToolError {
+    if confirms && !error.code().outcome_uncertain() {
+        let suffix = match words {
+            HoldWords::Send => " This hold is used up.",
+            HoldWords::Delete => AFTER_TAKE,
+        };
+        with_files(error, suffix)
     } else {
         error
     }
@@ -4170,8 +4633,13 @@ impl MailTools {
     async fn call_own(
         &self,
         request: CallToolRequestParams,
-        context: RequestContext<RoleServer>,
+        mut context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        if request.arguments.as_ref().and_then(hold_id).is_some()
+            && let Some(parts) = context.extensions.get_mut::<Parts>()
+        {
+            parts.extensions.insert(Confirming);
+        }
         let call = ToolCallContext::new(self, request, context);
         let response = self.context.router.call(call).await?;
         if let CallToolResponse::Complete(result) = &response
@@ -4288,25 +4756,39 @@ impl MailTools {
     }
 
     /// Checks and pins the message before sharing the hold lifecycle with deletes.
-    async fn hold_step<P, F>(
+    async fn hold_step<P, F, T>(
         &self,
         parts: &Parts,
         tool: &str,
         params: P,
         ttl: Duration,
-        prepare: impl AsyncFnOnce(P) -> Result<(Option<forward::Forwarded>, F), ToolError>,
-    ) -> Result<Json<SendOutput>, ToolError>
+        held: impl FnOnce(Hold) -> T,
+        prepare: impl AsyncFnOnce(
+            P,
+        )
+            -> Result<(Option<forward::Forwarded>, HoldQuestions, F), ToolError>,
+    ) -> Result<Json<T>, ToolError>
     where
         P: Serialize,
-        F: Future<Output = Result<SentMessage, ToolError>>,
+        F: Future<Output = Result<T, ToolError>>,
     {
         let mut arguments = serde_json::to_value(&params)
             .map_err(|_| invalid_input("could not read the message arguments"))?;
-        let confirms = arguments.as_object().and_then(hold_id).is_some();
-        let (forwarded, send) = prepare(params).await?;
+        let confirms = parts.extensions.get::<Confirming>().is_some();
+        let (forwarded, questions, send) = prepare(params).await.map_err(|error| {
+            if confirms {
+                before_send_hold(error)
+            } else {
+                error
+            }
+        })?;
+        let messages = arguments
+            .get("messages")
+            .and_then(serde_json::Value::as_array)
+            .map(Vec::len);
         pin_forward(&mut arguments, forwarded.as_ref());
         if let Some((id, expires_at)) = self
-            .hold(parts, tool, &mut arguments, true, ttl, None)
+            .hold(parts, tool, &mut arguments, questions, ttl, None)
             .await?
         {
             let files: Vec<FileDigest<'_>> = arguments
@@ -4315,27 +4797,19 @@ impl MailTools {
                 .transpose()
                 .map_err(|_| invalid_input("could not read the held attachments"))?
                 .unwrap_or_default();
-            let next = next_step(tool, &id, &expires_at, &files, forwarded.as_ref());
-            return Ok(Json(SendOutput {
-                status: SendStatus::Held,
-                message_id: None,
-                sent_copy: None,
-                hold: Hold::waiting(id, expires_at, next),
-            }));
+            let next = next_step(tool, &id, &expires_at, &files, forwarded.as_ref(), messages);
+            return Ok(Json(held(Hold::waiting(id, expires_at, next))));
         }
-        let result = async {
-            self.check_send(parts, tool).await?;
-            send.await.map(SendOutput::sent).map(Json)
-        }
-        .await;
-        result.map_err(|error| after_take(error, confirms))
+        send.await
+            .map(Json)
+            .map_err(|error| after_take(error, confirms, HoldWords::Send))
     }
 
     async fn asks_to_hold(
         &self,
         parts: &Parts,
         tool: &str,
-        arguments: &serde_json::Value,
+        calls: &[serde_json::Value],
     ) -> Result<bool, ToolError> {
         let Some(usage) = self.context.usage.as_deref() else {
             return Ok(false);
@@ -4348,10 +4822,15 @@ impl MailTools {
             Some(Selection::Mailbox(account)) => Some(account),
             _ => None,
         };
-        let call = ToolCall::new(tool, caller)
-            .with_arguments(arguments.as_object())
-            .with_mailbox(selected);
-        Ok(usage.holds(call).await)
+        for arguments in calls {
+            let call = ToolCall::new(tool, caller)
+                .with_arguments(arguments.as_object())
+                .with_mailbox(selected);
+            if usage.holds(call).await {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Take a given handle once, or store a new hold if the hook asks.
@@ -4360,7 +4839,7 @@ impl MailTools {
         parts: &Parts,
         tool: &str,
         arguments: &mut serde_json::Value,
-        ask: bool,
+        questions: HoldQuestions,
         ttl: Duration,
         listed: Option<&[Selector]>,
     ) -> Result<Option<(String, String)>, ToolError> {
@@ -4368,8 +4847,15 @@ impl MailTools {
         if let Some(arguments) = arguments.as_object_mut() {
             arguments.remove("hold_id");
         }
-        if handle.is_none() && (!ask || !self.asks_to_hold(parts, tool, arguments).await?) {
-            return Ok(None);
+        if handle.is_none() {
+            let (asked_tool, calls) = match &questions {
+                HoldQuestions::None => return Ok(None),
+                HoldQuestions::Call => (tool, std::slice::from_ref(&*arguments)),
+                HoldQuestions::Messages(calls) => ("send_message", calls.as_slice()),
+            };
+            if !self.asks_to_hold(parts, asked_tool, calls).await? {
+                return Ok(None);
+            }
         }
         if let Some(listed) = listed {
             // Only the fingerprint sees the selection's ids; the hook sees the parsed call.
@@ -4454,16 +4940,34 @@ impl MailTools {
 
     /// Asks the usage hook whether the caller may send a message, or a
     /// reply, from the mailbox the call acts on.
-    async fn check_send(&self, parts: &Parts, tool: &str) -> Result<(), ToolError> {
+    async fn admit_send(
+        &self,
+        parts: &Parts,
+        tool: &str,
+        sent_before: Option<usize>,
+    ) -> Result<(), ToolError> {
         let caller = parts.extensions.get::<Authenticated>();
         // Without a caller, opening the mailbox fails next.
-        let (Some(usage), Some(caller)) = (self.context.usage.as_deref(), caller) else {
+        let Some(caller) = caller.filter(|_| self.context.usage.is_some()) else {
             return Ok(());
         };
         let mailbox = Self::require_account(parts)?;
         let sending = Sending::new(caller, &mailbox, tool);
+        self.check_send(
+            parts,
+            sent_before.map_or(sending, |n| sending.with_sent_before(n)),
+        )
+        .await
+    }
+
+    async fn check_send(&self, parts: &Parts, sending: Sending<'_>) -> Result<(), ToolError> {
+        let Some(usage) = self.context.usage.as_deref() else {
+            return Ok(());
+        };
         usage.before_send(sending).await.map_err(|refusal| {
-            tracing::info!(tool, "the usage hook refused a message");
+            if sending.sent_before.is_none() {
+                tracing::info!(tool = sending.tool, "the usage hook refused a message");
+            }
             if let Some(note) = Note::of(Some(parts)) {
                 note.send_refused();
             }
@@ -4517,6 +5021,9 @@ impl Drop for CallEnded {
         {
             end = end.with_changes(changes);
         }
+        if let Some(sent) = note.and_then(Note::sent) {
+            end = end.with_sent(sent);
+        }
         let call = ToolCall::new(&self.name, &self.caller)
             .with_read_only(self.read_only)
             .with_arguments(self.arguments.as_ref())
@@ -4557,8 +5064,15 @@ impl ServerHandler for MailTools {
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        context: RequestContext<RoleServer>,
+        mut context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        if request.name == "send_messages"
+            && self.context.usage.is_some()
+            && let Some(parts) = context.extensions.get_mut::<Parts>()
+            && parts.extensions.get::<Note>().is_none()
+        {
+            parts.extensions.insert(Note::new(Span::none()));
+        }
         let parts = context.extensions.get::<Parts>();
         let note = Note::of(parts);
         let refused = matches!(
@@ -5406,6 +5920,206 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn batch_sends_stop_at_the_first_unsent_message() {
+        use super::{
+            MessageStatus::*, Note, OutgoingMessage, SentCopy, SentMessage, TIME_BUDGET, ToolError,
+            ToolErrorCode, send_each,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        use tokio::time::{Instant, advance};
+        use tokio_util::sync::CancellationToken;
+
+        let failed_first = "0 of 3 messages sent; message 1 failed: stopped; the last 2 weren't tried: call again with only them";
+        let deadline_second =
+            "1 of 3 messages sent; the last 2 weren't tried in time: call again with only them";
+        let cancel_second =
+            "1 of 3 messages sent; the call was cancelled, so the last 2 weren't tried";
+        #[rustfmt::skip]
+        let cases = [
+            ("all", [Sent, Sent, Sent], "3 messages sent", 3, 3, 3),
+            ("uncertain", [Sent, Uncertain, NotReached], "1 of 3 messages sent; message 2 may have been sent: don't send it again unless the user, told this, asks you to; the last 1 weren't tried: call again with only them", 2, 2, 1),
+            ("failed", [Failed, NotReached, NotReached], failed_first, 1, 1, 0),
+            ("refuse first", [Failed, NotReached, NotReached], failed_first, 1, 0, 0),
+            ("refuse third", [Sent, Sent, Failed], "2 of 3 messages sent; message 3 failed: stopped", 3, 2, 2),
+            ("deadline before second", [Sent, NotReached, NotReached], deadline_second, 1, 1, 1),
+            ("deadline during second", [Sent, Sent, NotReached], "2 of 3 messages sent; the last 1 weren't tried in time: call again with only them", 2, 2, 2),
+            ("cancel after first", [Sent, NotReached, NotReached], cancel_second, 1, 1, 1),
+            ("cancel in admission", [Sent, NotReached, NotReached], cancel_second, 2, 1, 1),
+            ("deadline in admission", [Sent, NotReached, NotReached], deadline_second, 2, 1, 1),
+            ("cancel before first", [NotReached, NotReached, NotReached], "0 of 3 messages sent; the call was cancelled, so the last 3 weren't tried", 0, 0, 0),
+        ];
+        for (case, statuses, sentence, admitted, tried, count) in cases {
+            let note = &Note::new(tracing::Span::none());
+            let token = &CancellationToken::new();
+            if case == "cancel before first" {
+                token.cancel();
+            }
+            let admissions = &AtomicUsize::new(0);
+            let dispatches = &AtomicUsize::new(0);
+            let out = send_each(
+                vec![OutgoingMessage::default(); 3],
+                Some(note),
+                Instant::now() + TIME_BUDGET,
+                token,
+                |i| async move {
+                    assert_eq!(i, admissions.fetch_add(1, Relaxed));
+                    match (case, i) {
+                        ("refuse first", 0) | ("refuse third", 2) => {
+                            note.send_refused();
+                            return Err(ToolError::new(ToolErrorCode::RateLimited, "stopped"));
+                        }
+                        ("cancel in admission", 1) => token.cancel(),
+                        ("deadline in admission", 1) => advance(TIME_BUDGET).await,
+                        _ => {}
+                    }
+                    Ok(())
+                },
+                || async { Ok(()) },
+                |_, _| async move {
+                    let i = dispatches.fetch_add(1, Relaxed);
+                    match (case, i) {
+                        ("uncertain", 1) => {
+                            return Err(ToolError::new(
+                                ToolErrorCode::SubmissionUncertain,
+                                "not the served reason",
+                            ));
+                        }
+                        ("failed", 0) => {
+                            return Err(ToolError::new(ToolErrorCode::Timeout, "stopped"));
+                        }
+                        ("deadline before second", 0) | ("deadline during second", 1) => {
+                            advance(TIME_BUDGET).await;
+                        }
+                        ("cancel after first", 0) => token.cancel(),
+                        _ => {}
+                    }
+                    Ok(SentMessage {
+                        message_id: format!("id-{i}"),
+                        sent_copy: SentCopy::NotRequested,
+                    })
+                },
+            )
+            .await;
+            assert_eq!(out.result, sentence, "{case}");
+            assert_batch_entries(&out.messages, statuses, case);
+            assert_eq!(
+                (
+                    admissions.load(Relaxed),
+                    dispatches.load(Relaxed),
+                    note.sent()
+                ),
+                (admitted, tried, Some(count)),
+                "{case}"
+            );
+            assert_eq!(
+                note.was_send_refused(),
+                case.starts_with("refuse"),
+                "{case}"
+            );
+        }
+    }
+
+    fn assert_batch_entries(
+        entries: &[super::MessageResult],
+        statuses: [super::MessageStatus; 3],
+        case: &str,
+    ) {
+        use super::{
+            MAY_HAVE_BEEN_SENT,
+            MessageStatus::{Failed, Sent, Uncertain},
+        };
+        assert_eq!(entries.len(), statuses.len(), "{case}");
+        for (i, (entry, status)) in entries.iter().zip(statuses).enumerate() {
+            assert_eq!(entry.status, status, "{case}");
+            assert_eq!(
+                entry.message_id,
+                (status == Sent).then(|| format!("id-{i}")),
+                "{case}"
+            );
+            assert_eq!(entry.sent_copy.is_some(), status == Sent, "{case}");
+            let reason = match status {
+                Failed => Some("stopped"),
+                Uncertain => Some(MAY_HAVE_BEEN_SENT),
+                _ => None,
+            };
+            assert_eq!(entry.reason.as_deref(), reason, "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dropped_batch_keeps_its_confirmed_prefix() {
+        use super::{
+            AccountId, Authenticated, CallEnd, CallEnded, Note, Outcome, OutgoingMessage, SentCopy,
+            SentMessage, TIME_BUDGET, ToolCall, UsageHook, send_each,
+        };
+        use std::sync::{Arc, Mutex};
+        use std::{
+            future::{Future, pending, poll_fn},
+            sync::atomic::{AtomicUsize, Ordering::Relaxed},
+            task::Poll,
+        };
+        #[derive(Default)]
+        struct Ends(Mutex<Vec<CallEnd>>);
+        impl UsageHook for Ends {
+            fn after_call(&self, call: ToolCall<'_>, end: CallEnd) {
+                assert_eq!(call.name, "send_messages");
+                self.0.lock().unwrap().push(end);
+            }
+        }
+        let usage = Arc::new(Ends::default());
+        let note = &Note::new(tracing::Span::none());
+        let ended = CallEnded {
+            usage: usage.clone(),
+            note: Some(note.clone()),
+            name: "send_messages".to_owned(),
+            read_only: false,
+            arguments: None,
+            caller: Authenticated::for_account(
+                AccountId("mailbox".to_owned()),
+                "test".to_owned(),
+                "mail".to_owned(),
+            ),
+            mailbox: None,
+            done: false,
+        };
+        let token = &tokio_util::sync::CancellationToken::new();
+        let tried = &AtomicUsize::new(0);
+        let mut batch = Box::pin(async move {
+            let _ended = ended;
+            send_each(
+                vec![OutgoingMessage::default(); 3],
+                Some(note),
+                tokio::time::Instant::now() + TIME_BUDGET,
+                token,
+                |_| async { Ok(()) },
+                || async { Ok(()) },
+                |_, _| async move {
+                    let i = tried.fetch_add(1, Relaxed);
+                    if i == 2 {
+                        return pending().await;
+                    }
+                    Ok(SentMessage {
+                        message_id: format!("id-{i}"),
+                        sent_copy: SentCopy::NotRequested,
+                    })
+                },
+            )
+            .await
+        });
+        poll_fn(|cx| {
+            assert!(batch.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        drop(batch);
+        assert_eq!(tried.load(Relaxed), 3);
+        assert_eq!(
+            *usage.0.lock().unwrap(),
+            [CallEnd::new(Outcome::Failed).with_sent(2)]
+        );
+    }
+
     #[test]
     fn change_summaries_cover_every_status_mix_for_each_change() {
         use super::{Change, Mode, OutcomeKind, summary};
@@ -5605,7 +6319,7 @@ mod tests {
         assert!(serde_json::from_value::<SendParams>(args.clone()).is_ok());
         pin_forward(&mut args, Some(&original));
         assert_eq!(args["forwarded"], original.pin);
-        let next = next_step("send_message", "hold", "expiry", &[], Some(&original));
+        let next = next_step("send_message", "hold", "expiry", &[], Some(&original), None);
         for expected in [
             "Old subject",
             "sender@example.org",
@@ -5641,12 +6355,25 @@ mod tests {
                 "placeholder-expiry",
                 &files,
                 None,
+                None,
             );
             assert!(next.contains(
                 "each attachment by name and size: a.pdf (1,234,567 bytes), b.csv (86 bytes)"
             ));
             assert!(next.contains(NOT_A_YES));
             assert!(next.contains(shown), "{next}");
+        }
+        let tool = MailTools::send_messages_tool_attr();
+        assert!(tool.description.as_deref().unwrap().contains(NOT_A_YES));
+        let next = next_step(&tool.name, "handle", "expiry", &[], None, Some(3));
+        for words in [
+            "each of these 3 messages",
+            "Cc and Bcc too",
+            "subject and whole body",
+            "said yes to them",
+            NOT_A_YES,
+        ] {
+            assert!(next.contains(words), "{next}");
         }
         assert!(super::HoldWords::Send.differs().contains(NOT_A_YES));
         let tool = MailTools::delete_message_tool_attr();
@@ -5669,6 +6396,19 @@ mod tests {
         let differs = super::HoldWords::Delete.differs();
         assert!(differs.contains("ask again before confirming the new hold"));
         assert!(differs.contains("not even a yes to the whole search"));
+    }
+
+    #[test]
+    fn send_recovery_does_not_invite_duplicate_sends() {
+        use super::{HoldWords, MAY_HAVE_BEEN_SENT, ToolError, ToolErrorCode, after_take};
+        let missing = HoldWords::Send.missing();
+        assert!(missing.starts_with("Not sent by this call:"));
+        assert!(missing.contains("a yes given before this answer doesn't cover it"));
+        let error = ToolError::new(ToolErrorCode::SubmissionUncertain, MAY_HAVE_BEEN_SENT);
+        assert_eq!(
+            after_take(error, true, HoldWords::Send).message(),
+            MAY_HAVE_BEEN_SENT
+        );
     }
 
     #[test]

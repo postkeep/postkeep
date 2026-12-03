@@ -326,6 +326,8 @@ impl ToolExtension for AccountTools {
     }
 }
 
+const HOLD_BCC: &str = "confirm@example.com";
+
 /// Writes the calls and messages it is asked about to the extension's log,
 /// and the ends of calls to its own. Over the limit, it lets only reads go
 /// ahead; it never lets A send, and gives A's outbox lower ceilings.
@@ -335,6 +337,9 @@ struct Usage {
     a: AccountId,
     over_limit: AtomicBool,
     holds: AtomicBool,
+    hold_for_bcc: AtomicBool,
+    send_questions: Mutex<Vec<(String, Value)>>,
+    refuse_send_message: AtomicBool,
     held_files: Mutex<Option<Value>>,
     change_questions: Mutex<Vec<Value>>,
 }
@@ -369,7 +374,18 @@ impl UsageHook for Usage {
                 .unwrap()
                 .push(json!(call.arguments.unwrap()));
         }
-        let holds = self.holds.load(Ordering::SeqCst);
+        let recipient_hold = if self.hold_for_bcc.load(Ordering::SeqCst) {
+            let args = json!(call.arguments.unwrap());
+            let yes = call.name == "send_message" && args["bcc"] == json!([HOLD_BCC]);
+            self.send_questions
+                .lock()
+                .unwrap()
+                .push((call.name.to_owned(), args));
+            yes
+        } else {
+            false
+        };
+        let holds = self.holds.load(Ordering::SeqCst) || recipient_hold;
         if holds {
             *self.held_files.lock().unwrap() = call
                 .arguments
@@ -392,8 +408,13 @@ impl UsageHook for Usage {
     fn before_send<'a>(&'a self, sending: Sending<'a>) -> CheckFuture<'a> {
         let kind = sending.tool;
         let (caller, mailbox) = (&sending.caller.principal, &sending.mailbox.0);
-        self.log.push(format!("{kind} {caller} {mailbox}"));
-        let verdict = if *sending.mailbox == self.a {
+        let sent = sending
+            .sent_before
+            .map_or_else(String::new, |n| format!(" sent_before {n}"));
+        self.log.push(format!("{kind} {caller} {mailbox}{sent}"));
+        let verdict = if *sending.mailbox == self.a
+            || (kind == "send_message" && self.refuse_send_message.load(Ordering::SeqCst))
+        {
             Err(Refusal::new(NO_SENDS_LEFT)
                 .with_retry_after(45)
                 .with_code(ToolErrorCode::RateLimited))
@@ -413,7 +434,11 @@ impl UsageHook for Usage {
             Some(Changes::Exact(changed)) => format!(" changed {changed}"),
             _ => String::new(),
         };
-        let entry = format!("{} {:?}{found}{held}{changes}", call.name, end.outcome);
+        let sent = end.sent.map_or_else(String::new, |n| format!(" sent {n}"));
+        let entry = format!(
+            "{} {:?}{found}{held}{changes}{sent}",
+            call.name, end.outcome
+        );
         self.ends.lock().unwrap().push(entry);
     }
 
@@ -493,6 +518,9 @@ async fn harness_with(configure: impl FnOnce(&mut MailConfig)) -> Harness {
         a: a.clone(),
         over_limit: AtomicBool::new(false),
         holds: AtomicBool::new(false),
+        hold_for_bcc: AtomicBool::new(false),
+        send_questions: Mutex::default(),
+        refuse_send_message: AtomicBool::new(false),
         held_files: Mutex::default(),
         change_questions: Mutex::default(),
     });
@@ -941,6 +969,7 @@ fn server_tools() -> Vec<(&'static str, Value, bool)> {
             json!({ "to": ["x@example.com"], "subject": "s", "body": "b" }),
             false,
         ),
+        ("send_messages", three_messages(), false),
         (
             "reply_to_message",
             json!({ "id": "m1", "body": "b" }),
@@ -1042,7 +1071,12 @@ async fn the_usage_hook_runs_before_every_tool_call() {
         named["mailbox"] = json!("b@example.com");
         let result = call(&h.limited, key, tool, named.clone()).await;
         let end = if result.is_ok() { "Done" } else { "Failed" };
-        assert_eq!(h.usage.ends(), [format!("{tool} {end}")]);
+        let sent = if tool == "send_messages" {
+            " sent 0"
+        } else {
+            ""
+        };
+        assert_eq!(h.usage.ends(), [format!("{tool} {end}{sent}")]);
         assert_eq!(
             result,
             call(&h.plain, key, tool, named).await,
@@ -1053,6 +1087,7 @@ async fn the_usage_hook_runs_before_every_tool_call() {
         }
         let mut asked = vec![format!("usage {tool} {b} [{}]", keys.join(","))];
         match tool {
+            "send_messages" => asked.push(format!("send_message key:1 {b} sent_before 0")),
             "send_message" => asked.push(format!("send_message key:1 {b}")),
             "reply_to_message" => asked.push(format!("reply_to_message key:1 {b}")),
             _ => {}
@@ -1067,6 +1102,21 @@ async fn the_usage_hook_runs_before_every_tool_call() {
     );
     assert_eq!(h.tools.take(), Vec::<String>::new());
     assert_eq!(h.usage.ends(), Vec::<String>::new());
+}
+
+fn three_messages() -> Value {
+    json!({"save_to_sent": false, "messages": (1..=3).map(|i| json!({
+        "to": ["x@example.com"], "subject": format!("Batch message {i}"), "body": "b"
+    })).collect::<Vec<_>>()})
+}
+
+fn batch_statuses(answer: &Value) -> Vec<&str> {
+    answer["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["status"].as_str().unwrap())
+        .collect()
 }
 
 #[tokio::test]
@@ -1108,6 +1158,26 @@ async fn the_usage_hook_can_refuse_calls_and_messages() {
     assert_eq!(h.tools.take(), ["usage send_message - [body,subject,to]"]);
     assert_eq!(h.usage.ends(), ["send_message Failed"]);
 
+    for mailbox in [None, Some("b@example.com")] {
+        let mut batch = three_messages();
+        if let Some(mailbox) = mailbox {
+            h.usage.refuse_send_message.store(true, Ordering::SeqCst);
+            batch["mailbox"] = json!(mailbox);
+        }
+        let selected = if mailbox.is_some() { &h.b.0 } else { a };
+        let out = call(&h.limited, key, "send_messages", batch).await.unwrap();
+        assert_eq!(
+            batch_statuses(&out),
+            ["failed", "not_reached", "not_reached"]
+        );
+        assert_eq!(out["messages"][0]["reason"], NO_SENDS_LEFT);
+        assert_eq!(
+            h.tools.take()[1..],
+            [format!("send_message key:1 {selected} sent_before 0")]
+        );
+        assert_eq!(ended(&h.usage).await, ["send_messages Refused sent 0"]);
+    }
+
     h.usage.over_limit.store(true, Ordering::SeqCst);
     let result = tool_result(&h.limited, key, "send_message", message).await;
     assert_eq!(result["content"][0]["text"], OVER_LIMIT);
@@ -1125,8 +1195,21 @@ async fn the_usage_hook_can_refuse_calls_and_messages() {
     assert_eq!(h.usage.ends(), ["list_folders Failed"]);
 }
 
-/// One loopback SMTP submission, returning the exact bytes it accepted.
-async fn receive_smtp(listener: TcpListener) -> String {
+/// Loopback SMTP submissions, returning the bytes in each session, including
+/// a session closed before its DATA acknowledgement when requested (zero-based).
+async fn receive_smtp(
+    listener: TcpListener,
+    sessions: usize,
+    uncertain: Option<usize>,
+) -> Vec<String> {
+    let mut messages = Vec::new();
+    for i in 0..sessions {
+        messages.push(smtp_session(&listener, uncertain == Some(i)).await);
+    }
+    messages
+}
+
+async fn smtp_session(listener: &TcpListener, uncertain: bool) -> String {
     let (stream, _) = listener.accept().await.unwrap();
     let (read, mut write) = stream.into_split();
     write.write_all(b"220 test ready\r\n").await.unwrap();
@@ -1147,6 +1230,9 @@ async fn receive_smtp(listener: TcpListener) -> String {
                     raw.push_str(&line);
                     raw.push_str("\r\n");
                 }
+                if uncertain {
+                    break;
+                }
                 b"250 accepted\r\n"
             }
             "QUIT" => {
@@ -1164,7 +1250,7 @@ async fn receive_smtp(listener: TcpListener) -> String {
 async fn a_held_send_pins_the_bytes_of_its_uploads() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let h = harness_with(|mail| mail.smtp.port = listener.local_addr().unwrap().port()).await;
-    let smtp = tokio::spawn(receive_smtp(listener));
+    let smtp = tokio::spawn(receive_smtp(listener, 1, None));
     h.usage.holds.store(true, Ordering::SeqCst);
     let key = "search-key";
     let message = |id: &str| {
@@ -1198,7 +1284,7 @@ async fn a_held_send_pins_the_bytes_of_its_uploads() {
     assert!(error.contains("these arguments differ"), "{error}");
     let mut confirm = message(&id);
     confirm["hold_id"] = held["hold_id"].clone();
-    let sent = call(&h.limited, key, "send_message", confirm)
+    let sent = call(&h.limited, key, "send_message", confirm.clone())
         .await
         .unwrap();
     assert_eq!(sent["status"], "sent");
@@ -1206,7 +1292,46 @@ async fn a_held_send_pins_the_bytes_of_its_uploads() {
         .await
         .unwrap()
         .unwrap();
-    assert!(raw.contains("filename=\"data.csv\"") && raw.contains("\r\n\r\nYWJj\r\n"));
+    assert!(raw[0].contains("filename=\"data.csv\"") && raw[0].contains("\r\n\r\nYWJj\r\n"));
+    let replay = call(&h.limited, key, "send_message", confirm)
+        .await
+        .unwrap_err();
+    assert!(replay.contains("no upload has this id here"), "{replay}");
+    assert!(
+        replay.contains("a yes given before this answer doesn't cover it"),
+        "{replay}"
+    );
+    assert!(!replay.contains("Ask for a new one"), "{replay}");
+    for hold_id in [None, Some(json!(" \t"))] {
+        let mut fresh = message(&id);
+        if let Some(hold_id) = hold_id {
+            fresh["hold_id"] = hold_id;
+        }
+        let error = call(&h.limited, key, "send_message", fresh)
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("An earlier send may have used this upload"),
+            "{error}"
+        );
+        assert!(
+            error.contains("unless the user, told this, asks you to"),
+            "{error}"
+        );
+        assert!(
+            !error.contains("Ask for a new one") && !error.contains("with this hold_id"),
+            "{error}"
+        );
+    }
+    let mut draft = message(&id);
+    draft.as_object_mut().unwrap().remove("save_to_sent");
+    let draft = call(&h.limited, key, "create_draft", draft)
+        .await
+        .unwrap_err();
+    assert!(
+        draft.contains("Ask for a new one with upload_attachment"),
+        "{draft}"
+    );
     // A piece changed in the bucket after the hold refuses the whole send.
     let before = h.uploads.names();
     let changed = upload(&h.limited, key, b"abc").await;
@@ -1237,7 +1362,7 @@ async fn a_held_send_pins_the_bytes_of_its_uploads() {
 async fn a_held_send_checks_its_handle_before_asking_to_send() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let h = harness_with(|mail| mail.smtp.port = listener.local_addr().unwrap().port()).await;
-    let smtp = tokio::spawn(receive_smtp(listener));
+    let smtp = tokio::spawn(receive_smtp(listener, 6, Some(5)));
     h.usage.holds.store(true, Ordering::SeqCst);
     let key = "workspace-key";
     let message = json!({"to": ["x@example.com"], "subject": "s", "body": "placeholder body"});
@@ -1267,7 +1392,10 @@ async fn a_held_send_checks_its_handle_before_asking_to_send() {
         let error = call(&h.limited, token, "send_message", confirm.clone())
             .await
             .unwrap_err();
-        assert!(error.starts_with("Not sent: no held message"), "{error}");
+        assert!(
+            error.starts_with("Not sent by this call: no held message"),
+            "{error}"
+        );
         assert_eq!(
             h.tools.take(),
             ["usage send_message - [body,hold_id,subject,to]"]
@@ -1280,7 +1408,7 @@ async fn a_held_send_checks_its_handle_before_asking_to_send() {
         call(&h.limited, key, "send_message", wrong)
             .await
             .unwrap_err()
-            .starts_with("Not sent: no held message")
+            .starts_with("Not sent by this call: no held message")
     );
     h.tools.take();
     h.usage.ends();
@@ -1318,12 +1446,10 @@ async fn a_held_send_checks_its_handle_before_asking_to_send() {
     );
     assert_eq!(ended(&h.usage).await, ["send_message Refused"]);
     let result = tool_result(&h.limited, key, "send_message", confirm).await;
-    assert!(
-        result["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .starts_with("Not sent: no held message")
-    );
+    let missing = result["content"][0]["text"].as_str().unwrap();
+    assert!(missing.starts_with("Not sent by this call: no held message"));
+    assert!(missing.contains("may have sent it already"));
+    assert!(missing.contains("a yes given before this answer doesn't cover it"));
     assert_eq!(mcp_request::error_meta(&result)["code"], "hold_expired");
     assert_eq!(
         h.tools.take(),
@@ -1363,12 +1489,6 @@ async fn a_held_send_checks_its_handle_before_asking_to_send() {
         .await
         .unwrap();
     assert_eq!(sent["status"], "sent");
-    let raw = tokio::time::timeout(Duration::from_secs(5), smtp)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(raw.contains("filename=\"data.csv\""));
-    assert!(raw.contains("\r\n\r\nYWJj\r\n"));
     h.tools.take();
     assert_eq!(
         ended(&h.usage).await,
@@ -1448,6 +1568,144 @@ async fn a_held_send_checks_its_handle_before_asking_to_send() {
         "another tool never asks holds"
     );
     assert_eq!(ended(&h.usage).await, ["get_webhook_status Done"]);
+
+    // Reconnect B to the scripted provider for the batch cases.
+    h.store
+        .for_tenant("tenant-a")
+        .reconnect_imap_account(
+            &h.b,
+            "b@example.com",
+            &SecretString::from("app-password".to_owned()),
+            None,
+        )
+        .await
+        .unwrap();
+    let mut invalid = three_messages();
+    invalid["mailbox"] = json!("b@example.com");
+    invalid["messages"][2]["subject"] = json!("two\nlines");
+    let error = call(&h.limited, key, "send_messages", invalid)
+        .await
+        .unwrap_err();
+    assert!(
+        error.starts_with("message 3:") && error.contains("line breaks"),
+        "{error}"
+    );
+    assert_eq!(
+        h.tools.take(),
+        [format!(
+            "usage send_messages {} [messages,save_to_sent]",
+            h.b.0
+        )]
+    );
+    assert_eq!(ended(&h.usage).await, ["send_messages Failed"]);
+
+    for uncertain in [false, true] {
+        let mut batch = three_messages();
+        batch["mailbox"] = json!("b@example.com");
+        batch["hold_id"] = json!("  ");
+        if !uncertain {
+            h.usage.holds.store(false, Ordering::SeqCst);
+            h.usage.hold_for_bcc.store(true, Ordering::SeqCst);
+            batch["messages"][1]["bcc"] = json!([HOLD_BCC]);
+        }
+        let held = call(&h.limited, key, "send_messages", batch.clone())
+            .await
+            .unwrap();
+        assert_eq!(held["result"], "held for the user's yes; nothing sent");
+        assert!(held.get("messages").is_none());
+        assert!(
+            held["next"]
+                .as_str()
+                .unwrap()
+                .contains("each of these 3 messages")
+        );
+        assert_eq!(ended(&h.usage).await, ["send_messages Done held"]);
+        let b = &h.b.0;
+        assert_eq!(
+            h.tools.take(),
+            [
+                format!("usage send_messages {b} [hold_id,messages,save_to_sent]"),
+                format!("holds send_message key:1 {b}")
+            ]
+        );
+        if !uncertain {
+            let questions = std::mem::take(&mut *h.usage.send_questions.lock().unwrap());
+            assert_eq!(
+                questions,
+                [
+                    (
+                        "send_message".to_owned(),
+                        json!({"to": ["x@example.com"], "cc": [], "bcc": [],
+                    "subject": "Batch message 1", "body": "b", "save_to_sent": false})
+                    ),
+                    (
+                        "send_message".to_owned(),
+                        json!({"to": ["x@example.com"], "cc": [], "bcc": [HOLD_BCC],
+                    "subject": "Batch message 2", "body": "b", "save_to_sent": false})
+                    ),
+                ]
+            );
+            h.usage.hold_for_bcc.store(false, Ordering::SeqCst);
+            h.usage.holds.store(true, Ordering::SeqCst);
+        }
+        batch["hold_id"] = held["hold_id"].clone();
+        let out = call(&h.limited, key, "send_messages", batch.clone())
+            .await
+            .unwrap();
+        let mut checks = vec![
+            format!("usage send_messages {b} [hold_id,messages,save_to_sent]"),
+            format!("send_message key:1 {b} sent_before 0"),
+            format!("send_message key:1 {b} sent_before 1"),
+        ];
+        if uncertain {
+            assert_eq!(batch_statuses(&out), ["sent", "uncertain", "not_reached"]);
+            assert!(
+                out["messages"][1]["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("missing from Sent even when it was sent")
+            );
+            assert!(
+                out["result"]
+                    .as_str()
+                    .unwrap()
+                    .contains("message 2 may have been sent: don't send it again")
+            );
+            assert_eq!(ended(&h.usage).await, ["send_messages Done sent 1"]);
+        } else {
+            assert_eq!(batch_statuses(&out), ["sent"; 3], "{out}");
+            assert_eq!(out["result"], "3 messages sent");
+            checks.push(format!("send_message key:1 {b} sent_before 2"));
+            assert_eq!(ended(&h.usage).await, ["send_messages Done sent 3"]);
+        }
+        assert_eq!(h.tools.take(), checks);
+        let again = tool_result(&h.limited, key, "send_messages", batch).await;
+        assert_eq!(mcp_request::error_meta(&again)["code"], "hold_expired");
+        assert!(
+            again["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("a yes given before this answer doesn't cover it")
+        );
+        assert_eq!(
+            h.tools.take(),
+            [format!(
+                "usage send_messages {b} [hold_id,messages,save_to_sent]"
+            )]
+        );
+        assert_eq!(ended(&h.usage).await, ["send_messages Failed"]);
+    }
+    let raw = tokio::time::timeout(Duration::from_secs(5), smtp)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(raw[0].contains("filename=\"data.csv\"") && raw[0].contains("\r\n\r\nYWJj\r\n"));
+    for (raw, i) in raw.iter().skip(1).zip([1, 2, 3, 1, 2]) {
+        assert!(
+            raw.contains(&format!("Subject: Batch message {i}\r\n")),
+            "{raw}"
+        );
+    }
 }
 
 #[tokio::test]

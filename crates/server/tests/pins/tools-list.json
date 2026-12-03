@@ -2459,6 +2459,200 @@
         }
       },
       {
+        "name": "send_messages",
+        "title": "Send messages",
+        "description": "Send 1 to 20 new plain-text emails from the user's address in one call, each written for its own recipients: individual mail, not newsletters or marketing. For attachments, a forward or a reply, use send_message or reply_to_message. Confirm every message with the user first. They go one at a time, in order, stopping at the first one not sent, and the answer gives each one's status; send again only those not_reached. If a call gets no answer, some or all of its messages may have gone, even ones missing from Sent: don't send them again unless the user, told this, asks you to. Where the user confirms every send, this answers with a hold_id and sends nothing: call again with the same arguments and its hold_id only after the user has seen each of these messages and said yes to them; a request to send it is not a yes.",
+        "inputSchema": {
+          "$defs": {
+            "NewMessage": {
+              "additionalProperties": false,
+              "description": "One new plain-text message in a batch.",
+              "properties": {
+                "bcc": {
+                  "default": [],
+                  "description": "Blind carbon-copy recipients.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "body": {
+                  "description": "Plain-text body.",
+                  "type": "string"
+                },
+                "cc": {
+                  "default": [],
+                  "description": "Carbon-copy recipients.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "subject": {
+                  "description": "Subject line.",
+                  "type": "string"
+                },
+                "to": {
+                  "description": "Recipients, as `alice@example.com` or `Alice <alice@example.com>`.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "to",
+                "subject",
+                "body"
+              ],
+              "type": "object"
+            }
+          },
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "additionalProperties": false,
+          "properties": {
+            "hold_id": {
+              "default": null,
+              "description": "Only where the user confirms every send: the hold_id of a held answer, to send that message once the user has seen it and said yes to it; a request to send it is not a yes. Pass it with exactly the same other arguments as the call that held it.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "messages": {
+              "description": "The messages, 1 to 20, sent in this order.",
+              "items": {
+                "$ref": "#/$defs/NewMessage"
+              },
+              "maxItems": 20,
+              "minItems": 1,
+              "type": "array"
+            },
+            "save_to_sent": {
+              "default": null,
+              "description": "Save a copy in the Sent folder (default true). Ignored where the mail\nserver saves sent mail itself (Gmail and Outlook).",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "messages"
+          ],
+          "type": "object"
+        },
+        "outputSchema": {
+          "$defs": {
+            "MessageResult": {
+              "description": "What happened to one message in a batch.",
+              "properties": {
+                "message_id": {
+                  "description": "Message-ID of the sent message.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "reason": {
+                  "description": "Why, in words to relay.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "sent_copy": {
+                  "description": "What happened with the copy in the Sent folder.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "status": {
+                  "$ref": "#/$defs/MessageStatus",
+                  "description": "Outcome."
+                }
+              },
+              "required": [
+                "status"
+              ],
+              "type": "object"
+            },
+            "MessageStatus": {
+              "description": "The outcome of one message in a batch.",
+              "oneOf": [
+                {
+                  "const": "sent",
+                  "description": "The provider took it.",
+                  "type": "string"
+                },
+                {
+                  "const": "failed",
+                  "description": "Not sent; see reason.",
+                  "type": "string"
+                },
+                {
+                  "const": "uncertain",
+                  "description": "It may have gone; see reason.",
+                  "type": "string"
+                },
+                {
+                  "const": "not_reached",
+                  "description": "Never tried.",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "properties": {
+            "expires_at": {
+              "description": "When the hold ends, in RFC 3339.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "hold_id": {
+              "description": "A held call's single-use handle.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "messages": {
+              "description": "Each message's outcome, in input order; absent while held.",
+              "items": {
+                "$ref": "#/$defs/MessageResult"
+              },
+              "type": "array"
+            },
+            "next": {
+              "description": "What the agent must show and ask before making the confirming call.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "result": {
+              "description": "What happened in the batch.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "result"
+          ],
+          "type": "object"
+        },
+        "annotations": {
+          "title": "Send messages",
+          "readOnlyHint": false,
+          "destructiveHint": true,
+          "idempotentHint": false,
+          "openWorldHint": true
+        }
+      },
+      {
         "name": "set_webhook_enabled",
         "title": "Set webhook enabled",
         "description": "Turn this account's new-mail webhook on or off. Enabling resumes delivery and retries events kept while it was paused. Turning a webhook back on after it was turned off skips events queued while it was off. Enabling is refused when the saved settings cannot be decrypted, or when the saved URL is empty or invalid; disabling still turns that row off. The endpoint URL, auth header and signing secret are not changed here.",

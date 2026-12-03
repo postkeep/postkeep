@@ -22,7 +22,7 @@ use super::{
     mailbox_error,
 };
 use crate::bucket::Bucket;
-use crate::mailbox::Selector;
+use crate::mailbox::{Selector, send_again_only};
 use crate::text;
 use crate::upload::{
     MAX_UPLOAD_BYTES, MAX_UPLOAD_MIB, UPLOAD_PIECE, UPLOAD_TIME, UPLOADS_OFF, delete_pieces,
@@ -316,10 +316,11 @@ pub(super) fn files_line(files: &[NewAttachment]) -> String {
 /// kept ahead of the line that says its uploads went with the try, so that
 /// line stays last.
 pub(super) fn with_files(error: ToolError, files: &str) -> ToolError {
+    let went = went_line(&error);
     error.map_message(|error| {
-        error.strip_suffix(WENT).map_or_else(
+        error.strip_suffix(went).map_or_else(
             || format!("{error}{files}"),
-            |words| format!("{}{files}\n{WENT}", words.trim_end()),
+            |words| format!("{}{files}\n{went}", words.trim_end()),
         )
     })
 }
@@ -332,14 +333,50 @@ fn checked(file: &OutgoingAttachment) -> Result<(), String> {
     })
 }
 
-const NO_UPLOAD: &str = "no upload has this id here. It may have been used on a message \
-    already, have ended, or belong to another mailbox or app. Ask for a new one with \
-    upload_attachment.";
+const UPLOAD_MISSING: &str = "no upload has this id here. It may have been used on a message \
+    already, have ended, or belong to another mailbox or app.";
+#[derive(Clone, Copy)]
+pub(super) enum UploadUse {
+    Send,
+    Draft,
+}
+
+impl UploadUse {
+    const fn replacement(self) -> &'static str {
+        match self {
+            Self::Send => concat!(
+                " An earlier send may have used this upload, and its message may have been sent. ",
+                "Use upload_attachment again for a message you know wasn't sent. ",
+                "If it may have been sent, don't upload again to resend it ",
+                send_again_only!(),
+                "."
+            ),
+            Self::Draft => " Ask for a new one with upload_attachment.",
+        }
+    }
+
+    fn missing(self, place: &str) -> ToolError {
+        ToolError::new(
+            ToolErrorCode::NotFound,
+            format!("{place}: {UPLOAD_MISSING}{}", self.replacement()),
+        )
+    }
+}
+
 const NOT_ARRIVED: &str = "the file for this upload hasn't arrived. Send it with its token, or \
     let its upload finish, then call again.";
 const NOT_USED: &str =
     "Not sent: postkeep couldn't use the uploaded files just now. Try again in a minute.";
+const WENT_UNCERTAIN: &str = "Its uploaded files went with this try.";
 const WENT: &str = "Its uploaded files went with this try: upload them again to send them.";
+
+const fn went_line(error: &ToolError) -> &'static str {
+    if error.code().outcome_uncertain() {
+        WENT_UNCERTAIN
+    } else {
+        WENT
+    }
+}
 
 /// The mailbox and the caller of a call, whose uploads it makes and attaches.
 pub(super) fn caller(parts: &Parts) -> Result<(AccountId, &Authenticated), ToolError> {
@@ -386,14 +423,18 @@ impl Uploads {
         &self,
         bucket: Option<&dyn Bucket>,
         files: &mut Vec<OutgoingAttachment>,
+        purpose: UploadUse,
     ) -> Result<(), ToolError> {
         for (place, upload) in &self.0 {
             let unreadable = || {
+                let replacement = match purpose {
+                    UploadUse::Send => purpose.replacement(),
+                    UploadUse::Draft => " Try again in a minute, or upload it again.",
+                };
                 ToolError::new(
                     ToolErrorCode::ProviderUnavailable,
                     format!(
-                        "attachment {:?}: the uploaded file could not be read; nothing was sent. \
-                     Try again in a minute, or upload it again.",
+                        "attachment {:?}: the uploaded file could not be read; nothing was sent.{replacement}",
                         upload.filename
                     ),
                 )
@@ -443,6 +484,7 @@ impl MailTools {
         &self,
         parts: &Parts,
         files: &mut [NewAttachment],
+        purpose: UploadUse,
     ) -> Result<(), ToolError> {
         let mut total = 0_usize;
         for (number, file) in files.iter_mut().enumerate() {
@@ -476,10 +518,14 @@ impl MailTools {
                     ));
                 }
                 Ok(UploadLookup::Missing) => {
-                    return Err(ToolError::new(
-                        ToolErrorCode::NotFound,
-                        format!("{place}: {NO_UPLOAD}"),
-                    ));
+                    return Err(if parts.extensions.get::<super::Confirming>().is_some() {
+                        super::before_send_hold(ToolError::new(
+                            ToolErrorCode::NotFound,
+                            format!("{place}: {UPLOAD_MISSING}"),
+                        ))
+                    } else {
+                        purpose.missing(&place)
+                    });
                 }
                 Err(err) => {
                     tracing::error!(error = %err, "could not look up an upload");
@@ -521,6 +567,7 @@ impl MailTools {
         &self,
         parts: &Parts,
         uploads: &Uploads,
+        purpose: UploadUse,
         call: impl Future<Output = Result<T, ToolError>>,
     ) -> Result<T, ToolError> {
         if uploads.0.is_empty() {
@@ -548,10 +595,7 @@ impl MailTools {
                     .copied()
                     .ok_or_else(|| ToolError::new(ToolErrorCode::ProviderUnavailable, NOT_USED))?;
                 let name = &upload.filename;
-                return Err(ToolError::new(
-                    ToolErrorCode::NotFound,
-                    format!("attachment {} ({name:?}): {NO_UPLOAD}", place + 1),
-                ));
+                return Err(purpose.missing(&format!("attachment {} ({name:?})", place + 1)));
             }
             Err(err) => {
                 tracing::error!(error = %err, "could not use the uploaded files");
@@ -560,8 +604,10 @@ impl MailTools {
         };
         let (store, bucket) = (self.context.store.clone(), self.context.bucket.clone());
         tokio::spawn(async move { delete_pieces(&store, bucket.as_deref(), &used).await });
-        call.await
-            .map_err(|error| error.map_message(|message| format!("{message} {WENT}")))
+        call.await.map_err(|error| {
+            let went = went_line(&error);
+            error.map_message(|message| format!("{message} {went}"))
+        })
     }
 }
 
@@ -763,15 +809,17 @@ mod tests {
 
     #[test]
     fn the_line_that_uploads_went_stays_last() {
-        let error = ToolError::new(
-            ToolErrorCode::SubmissionUncertain,
-            format!("Not sent.\n{WENT}"),
-        );
-        let held = with_files(error, " Hold used.");
-        let error = with_files(held, "\nAttachments in this message: a.pdf.");
-        let lines = "Not sent. Hold used.\nAttachments in this message: a.pdf.\n";
-        assert_eq!(error.message(), format!("{lines}{WENT}"));
-        assert_eq!(error.code(), ToolErrorCode::SubmissionUncertain);
+        for (code, went) in [
+            (ToolErrorCode::InvalidInput, WENT),
+            (ToolErrorCode::SubmissionUncertain, WENT_UNCERTAIN),
+        ] {
+            let error = ToolError::new(code, format!("Send error.\n{went}"));
+            let held = with_files(error, " Hold used.");
+            let error = with_files(held, "\nAttachments in this message: a.pdf.");
+            let lines = "Send error. Hold used.\nAttachments in this message: a.pdf.\n";
+            assert_eq!(error.message(), format!("{lines}{went}"));
+            assert_eq!(error.code(), code);
+        }
         assert_eq!(
             with_files(invalid_input("Not sent."), " Hold used.").message(),
             "Not sent. Hold used."

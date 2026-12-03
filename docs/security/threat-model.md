@@ -510,8 +510,10 @@ notices.
 - **A hold is not proof of the user's yes.** Where an embedding holds
   sends, it tells the agent to show the exact message and each attachment by
   name and size, and ask. A forward sends the original's files without the
-  agent reading them; show the original and its files as well. An agent
-  steered by mail can make both calls itself. Keep the app's confirmation
+  agent reading them; show the original and its files as well. A batch takes
+  one yes after the user sees every message, with the subject, whole body
+  and all recipients, including Cc and Bcc. An agent steered by mail can
+  make both calls itself. Keep the app's confirmation
   prompt on for sends and deletes: the agent cannot answer it.
 - **One call can move many messages to the trash.** An app's permission to
   call `delete_message` covers this too, as does permission to `move_message`

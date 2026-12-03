@@ -25,7 +25,8 @@ pub struct NewMailbox<'a> {
     pub provider: Provider,
 }
 
-/// A message that `send_message` or `reply_to_message` is about to send.
+/// A message about to be sent. A batch message appears as `send_message`,
+/// with [`Self::sent_before`] set.
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub struct Sending<'a> {
@@ -37,6 +38,9 @@ pub struct Sending<'a> {
     /// which [`UsageHook::before_call`] sees, or from the original, which
     /// the provider has not read yet.
     pub tool: &'a str,
+    /// For a batch, how many of its messages were confirmed sent before this one.
+    /// `None` for a single send or reply.
+    pub sent_before: Option<usize>,
 }
 
 impl<'a> Sending<'a> {
@@ -47,7 +51,15 @@ impl<'a> Sending<'a> {
             caller,
             mailbox,
             tool,
+            sent_before: None,
         }
+    }
+
+    /// The same message, sent in a batch with `sent_before` confirmed sends so far.
+    #[must_use]
+    pub const fn with_sent_before(mut self, sent_before: usize) -> Self {
+        self.sent_before = Some(sent_before);
+        self
     }
 }
 
@@ -123,7 +135,7 @@ pub enum Outcome {
     /// The tool answered with a result.
     Done,
     /// [`UsageHook::before_send`] refused the message the call was to send,
-    /// and the caller got that refusal as the tool's error.
+    /// and the caller got that refusal as the tool's error or a batch entry.
     Refused,
     /// The tool answered with an error, the call failed with a protocol
     /// error, or it stopped before it answered.
@@ -145,6 +157,9 @@ pub struct CallEnd {
     /// `update_flags` or `delete_message`. `None` for other tools, failed
     /// calls, held calls, or real runs with a failed or unverified write.
     pub changes: Option<Changes>,
+    /// Confirmed sends so far for an executed `send_messages`, including zero
+    /// and on a refusal or failure. `None` for held batches and other tools.
+    pub sent: Option<usize>,
 }
 
 impl CallEnd {
@@ -156,6 +171,7 @@ impl CallEnd {
             found: None,
             held: false,
             changes: None,
+            sent: None,
         }
     }
 
@@ -177,6 +193,13 @@ impl CallEnd {
     #[must_use]
     pub const fn with_changes(mut self, changes: Changes) -> Self {
         self.changes = Some(changes);
+        self
+    }
+
+    /// The same end with the number of confirmed sends in an executed batch.
+    #[must_use]
+    pub const fn with_sent(mut self, sent: usize) -> Self {
+        self.sent = Some(sent);
         self
     }
 }
@@ -240,7 +263,8 @@ pub trait UsageHook: Send + Sync + 'static {
     /// and an embedding's own, after the embedding's tool extension checked
     /// it. An unknown tenant or mailbox or an ambiguous address stops the
     /// call first. A [`Refusal`] becomes the call's error and the tool doesn't
-    /// run. The default allows every call.
+    /// run. The default allows every call. A batch appears as `send_messages`
+    /// with nested message arguments, not as individual calls.
     fn before_call<'a>(&'a self, call: ToolCall<'a>) -> CheckFuture<'a> {
         let _ = call;
         Box::pin(std::future::ready(Ok(())))
@@ -248,6 +272,8 @@ pub trait UsageHook: Send + Sync + 'static {
 
     /// Whether to hold this call for the user's yes rather than act at once.
     /// `send_message` and `reply_to_message` ask after checking their inputs.
+    /// `send_messages` asks as `send_message` for each message after checking
+    /// all its inputs; the first yes holds the entire batch.
     /// `delete_message` asks for a non-dry-run call with `ids`, a selection, or
     /// `permanent: true`, with targets to delete. Confirming calls don't ask.
     /// A held call never asks `before_send` and ends with [`CallEnd::held`].
@@ -279,8 +305,10 @@ pub trait UsageHook: Send + Sync + 'static {
     /// flag change or delete can report a dry run or the change count from
     /// the tool's answer ([`CallEnd::changes`]). [`Changes::Exact`] is absent
     /// when the answer reports a failed or unverified write.
-    /// Without the log, a refused message ends `Failed`, and search counts,
-    /// held marks and change results are absent.
+    /// An executed `send_messages` also reports [`CallEnd::sent`], even on a
+    /// refusal or failure. Batches report their outcome, hold mark and sent
+    /// count even without the log. For other tools, without the log, refusal
+    /// and hold marks and counts are absent.
     ///
     /// A call that stops before it answers, such as one whose tool panics
     /// or that the server drops as it shuts down, also ends `Failed`, and
@@ -295,13 +323,14 @@ pub trait UsageHook: Send + Sync + 'static {
         let _ = (call, end);
     }
 
-    /// Runs before `send_message` or `reply_to_message` sends a message,
-    /// after [`before_call`](Self::before_call) allowed the call and before
-    /// the mailbox is opened. A new message without recipients, or with
+    /// Runs before sending a message, after [`before_call`](Self::before_call)
+    /// allowed the call and before this message is handed to the provider.
+    /// A batch asks once per message as `send_message`, with
+    /// [`Sending::sent_before`] set. A new message without recipients, or with
     /// one that doesn't parse, fails before this runs, and so does a reply
     /// whose `to` names one that doesn't parse. A [`Refusal`] becomes the
-    /// tool's error and nothing is sent. The provider can still fail to
-    /// send a message this allowed, and a reply whose call names no `to`
+    /// tool's error or a batch entry, and that message isn't sent. The provider
+    /// can still fail to send a message this allowed, and a reply with no `to`
     /// is refused after this when the original's sender does not read as
     /// one address, or its `Reply-To` (or, for the mailbox's own message,
     /// its `To`) does not read as addresses, each alone or after a name, as

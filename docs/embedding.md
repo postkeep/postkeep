@@ -385,7 +385,7 @@ Uploads are on when `ServeArgs` gets the bucket settings of
 takes the bucket as `AppConfig::bucket`, and its cleanup is
 `app::purge_on_schedule` with the same bucket.
 
-A holding call sends nothing. It answers `status: "held"`, with `hold_id`,
+A held single send or reply sends nothing. It answers `status: "held"`, with `hold_id`,
 `expires_at` and `next`: show the user exactly the message, its recipients
 and whole body, and every attachment by name and size. For a forward, also
 show the original message and its files by name and size. Ask whether to send,
@@ -394,10 +394,22 @@ call the same tool with the same arguments and `hold_id`. The store keeps
 only a fingerprint, not the message. Holds expire and there is a soft cap
 per caller and mailbox. A changed message needs a new hold and its own yes.
 
-Scripts must check `status`: a held answer is not a sent message. The
+Scripts must check `status` for single sends: a held answer is not a sent
+message. A held `send_messages` answers with the same hold fields and a
+`result`, but no `messages`. The person gives one yes after seeing every
+message and its recipients, including Cc and Bcc. The
 holding call never asks `before_send`, and `after_call` hears `Done` with
 `CallEnd::held`. Only a matching, single-use confirming call asks
 `before_send`; a later refusal or failure uses the hold up too.
+
+For `send_messages`, the extension check and `before_call` see the real
+call, with recipients in the nested `messages` items. Include it in policies
+that check tool names or recipients there. `holds` asks about each message
+as `send_message` and holds the whole batch on the first yes. At execution,
+`before_send` sees each message as `send_message` with `Sending::sent_before`,
+the number already confirmed sent. A refusal stops the batch and the call
+ends `Refused`. `after_call` receives `CallEnd::sent` for every executed batch,
+including zero, refusals and failures; an uncertain send is not counted.
 
 `delete_message` asks before a non-dry-run call with `ids` (even one), a
 `selection` that lists messages to delete, or `permanent: true`. A held delete

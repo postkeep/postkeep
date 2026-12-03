@@ -300,6 +300,10 @@ fn tools() -> Vec<(&'static str, Value)> {
             "send_message",
             json!({ "to": ["x@example.com"], "subject": "s", "body": "b" }),
         ),
+        (
+            "send_messages",
+            json!({ "messages": [{ "to": ["x@example.com"], "subject": "s", "body": "b" }] }),
+        ),
         ("reply_to_message", json!({ "id": "m1", "body": "b" })),
         (
             "create_draft",
@@ -326,7 +330,7 @@ fn tools() -> Vec<(&'static str, Value)> {
     ]
 }
 
-const MAIL_TOOLS: usize = 11;
+const MAIL_TOOLS: usize = 12;
 
 fn with_mailbox(arguments: &Value, mailbox: Value) -> Value {
     let mut arguments = arguments.clone();
@@ -461,6 +465,16 @@ async fn every_tool_refuses_a_mailbox_the_caller_cannot_use() {
     }
 }
 
+fn mailbox_open_error(tool: &str, result: Result<Value, String>) -> String {
+    if tool == "send_messages" {
+        let answer = result.unwrap();
+        assert_eq!(answer["messages"][0]["status"], "failed");
+        answer["messages"][0]["reason"].as_str().unwrap().to_owned()
+    } else {
+        result.unwrap_err()
+    }
+}
+
 #[tokio::test]
 async fn every_tool_acts_on_the_selected_mailbox() {
     let h = harness(None).await;
@@ -479,9 +493,8 @@ async fn every_tool_acts_on_the_selected_mailbox() {
             let arguments = mailbox
                 .clone()
                 .map_or_else(|| arguments.clone(), |m| with_mailbox(arguments, m));
-            let error = call(&h.selecting, "two-mailboxes", tool, arguments)
-                .await
-                .unwrap_err();
+            let result = call(&h.selecting, "two-mailboxes", tool, arguments).await;
+            let error = mailbox_open_error(tool, result);
             assert!(
                 error.starts_with(opened),
                 "{tool} with {mailbox:?}: {error}"
@@ -614,7 +627,7 @@ async fn every_tool_can_select_a_mailbox_in_another_tenant() {
             )
             .await;
             if index < MAIL_TOOLS {
-                let error = result.unwrap_err();
+                let error = mailbox_open_error(tool, result);
                 assert!(
                     error.starts_with(OPENED_B),
                     "{tool} with {mailbox}: {error}"

@@ -743,6 +743,35 @@ async fn mcp_endpoint_lists_tools_and_reports_mail_errors() {
         )
         .await;
     assert_eq!(result["isError"], true);
+    let message = json!({"to": ["x@example.com"], "subject": "s", "body": "b"});
+    let mut broken_subject = message.clone();
+    broken_subject["subject"] = json!("s\nsecond line");
+    let mut attachment = message.clone();
+    attachment["attachments"] = json!([]);
+    for (messages, reason) in [
+        (vec![], "messages must contain 1 to 20 messages"),
+        (
+            vec![message.clone(); 21],
+            "messages must contain 1 to 20 messages",
+        ),
+        (
+            vec![message.clone(), message.clone(), broken_subject],
+            "message 3: ",
+        ),
+        (vec![attachment], "unknown field `attachments`"),
+    ] {
+        let result = harness
+            .call(&token, "send_messages", json!({"messages": messages}))
+            .await;
+        assert_eq!(result["isError"], true, "{result}");
+        assert!(
+            result["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains(reason),
+            "{result}"
+        );
+    }
     // create_draft's refusals; a blank id is a new draft, which needs a recipient.
     for (arguments, error) in [
         (
@@ -846,6 +875,7 @@ async fn tools_refuse_arguments_they_do_not_take() {
         "get_message": { "id": "imap.1" },
         "download_attachment": { "id": "imap.1", "attachment_id": "1" },
         "send_message": { "to": ["someone@example.com"], "subject": "s", "body": "b" },
+        "send_messages": { "messages": [{ "to": ["someone@example.com"], "subject": "s", "body": "b" }] },
         "reply_to_message": { "id": "imap.1", "body": "b" },
         "create_draft": { "to": ["someone@example.com"], "subject": "s", "body": "b" },
         "update_flags": { "id": "imap.1", "read": true },

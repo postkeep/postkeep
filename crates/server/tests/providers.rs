@@ -5885,9 +5885,7 @@ async fn outlook_keeps_the_draft_when_forward_send_returns_504() {
     );
     let error = error_text(&result);
     assert!(error.contains("may have been sent"), "{error}");
-    assert!(
-        error.ends_with("Its uploaded files went with this try: upload them again to send them.")
-    );
+    assert!(error.ends_with("Its uploaded files went with this try."));
     let before = harness.server.received_requests().await.unwrap().len();
     let again = harness.call_err(&token, "send_message", args).await;
     assert!(
@@ -7009,13 +7007,13 @@ async fn two_sends_of_one_upload_at_once_send_one_message() {
     } else {
         &second
     };
+    let error = error_text(refused);
+    assert!(error.contains(NO_UPLOAD), "{refused}");
     assert!(
-        refused["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains(NO_UPLOAD),
+        error.contains("unless the user, told this, asks you to"),
         "{refused}"
     );
+    assert!(!error.contains("Ask for a new one"), "{refused}");
     assert_eq!(sends(&harness.server).await, 1);
 }
 
