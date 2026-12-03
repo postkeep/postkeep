@@ -2735,6 +2735,8 @@ fn signed_in(body: &str) -> bool {
 #[tokio::test]
 async fn signing_in_again_ends_sessions_only_when_the_password_changes() {
     let app = app().await;
+    app.state
+        .set_usage_hook(Plan::refusing("refused@example.com"));
     // A different account is not affected by this address's password.
     let other_account = app.account_sign_in("me@fastmail.com", PASSWORD).await;
     let first = app.account_session().await;

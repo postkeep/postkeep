@@ -182,7 +182,28 @@ impl Store {
         imap_server: Option<&str>,
     ) -> Result<Account> {
         Ok(self
-            .write_imap_account(email, password, imap_server, false)
+            .write_imap_account(email, password, imap_server, false, None)
+            .await?
+            .account)
+    }
+
+    /// As [`Store::upsert_imap_account`], but only updates `id` and never
+    /// creates an account. Existing sessions are kept.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::AccountDeleted`] if `id` is absent from this
+    /// tenant, or [`StoreError::AccountConflict`] if it is not the IMAP
+    /// account for `email`. The other upsert errors still apply.
+    pub async fn reconnect_imap_account(
+        &self,
+        id: &AccountId,
+        email: &str,
+        password: &SecretString,
+        imap_server: Option<&str>,
+    ) -> Result<Account> {
+        Ok(self
+            .write_imap_account(email, password, imap_server, false, Some(id))
             .await?
             .account)
     }
@@ -216,11 +237,30 @@ impl Store {
         password: &SecretString,
         imap_server: Option<&str>,
     ) -> Result<UpsertedImapAccount> {
-        self.write_imap_account(email, password, imap_server, true)
+        self.write_imap_account(email, password, imap_server, true, None)
             .await
     }
 
-    /// The shared IMAP upsert. `end_sessions_on_change` deletes account-page
+    /// As [`Store::reconnect_imap_account`], but reports whether the password
+    /// changed and ends account-page sessions in the same transaction if so,
+    /// as in [`Store::upsert_imap_account_ending_sessions`].
+    ///
+    /// # Errors
+    ///
+    /// The same errors as [`Store::reconnect_imap_account`] apply, including
+    /// [`StoreError::AccountDeleted`] if `id` is absent from this tenant.
+    pub async fn reconnect_imap_account_ending_sessions(
+        &self,
+        id: &AccountId,
+        email: &str,
+        password: &SecretString,
+        imap_server: Option<&str>,
+    ) -> Result<UpsertedImapAccount> {
+        self.write_imap_account(email, password, imap_server, true, Some(id))
+            .await
+    }
+
+    /// The shared IMAP writer. `end_sessions_on_change` deletes account-page
     /// sessions only when the plaintext password actually changes.
     async fn write_imap_account(
         &self,
@@ -228,12 +268,17 @@ impl Store {
         password: &SecretString,
         imap_server: Option<&str>,
         end_sessions_on_change: bool,
+        target: Option<&AccountId>,
     ) -> Result<UpsertedImapAccount> {
+        const SET_PASSWORD: &str = "password_ciphertext = $3, imap_server = $4, \
+            updated_at = $5, password_rejected_at = NULL";
         let email = normalize_email(email)?;
-        // Compared outside the write. The insert below is the first
+        // Compared outside the write. The write below is the first
         // statement of its transaction, so a concurrent writer does not
         // turn that transaction into a snapshot conflict.
-        let observed = self.observed_imap_password(&email, password).await?;
+        let observed = self
+            .observed_imap_password(&email, password, target)
+            .await?;
         // The statement below writes the row in this store's tenant, and the
         // address is its key, which `credentials` reads back. The data key is
         // found, or made, before the transaction opens.
@@ -244,31 +289,49 @@ impl Store {
         let now = now();
         let new_id = uuid::Uuid::new_v4().to_string();
         let mut tx = self.begin_write().await?;
-        let inserted = sqlx::query(
-            "INSERT INTO accounts (id, email, password_ciphertext, provider, imap_server, created_at, updated_at, tenant) \
-             VALUES ($1, $2, $3, 'imap', $4, $5, $5, $6) \
-             ON CONFLICT (tenant, email) DO UPDATE SET \
-             password_ciphertext = excluded.password_ciphertext, imap_server = excluded.imap_server, \
-             updated_at = excluded.updated_at, password_rejected_at = NULL \
-             WHERE accounts.provider = 'imap' \
-             RETURNING id",
-        )
-        .bind(&new_id)
-        .bind(&email)
-        .bind(&ciphertext)
-        .bind(imap_server)
-        .bind(now)
-        .bind(self.tenant())
-        .fetch_optional(&mut *tx)
-        .await;
-        let row = match inserted {
+        let sql = if target.is_some() {
+            format!(
+                "UPDATE accounts SET {SET_PASSWORD} \
+                     WHERE id = $1 AND email = $2 AND tenant = $6 AND provider = 'imap' RETURNING id"
+            )
+        } else {
+            format!(
+                "INSERT INTO accounts (id, email, password_ciphertext, provider, imap_server, created_at, updated_at, tenant) \
+                     VALUES ($1, $2, $3, 'imap', $4, $5, $5, $6) \
+                     ON CONFLICT (tenant, email) DO UPDATE SET {SET_PASSWORD} \
+                     WHERE accounts.provider = 'imap' RETURNING id"
+            )
+        };
+        // Both statements interpolate only the constant column assignments.
+        let written = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(target.map_or(&new_id, |id| &id.0))
+            .bind(&email)
+            .bind(&ciphertext)
+            .bind(imap_server)
+            .bind(now)
+            .bind(self.tenant())
+            .fetch_optional(&mut *tx)
+            .await;
+        let row = match written {
             Ok(row) => row,
             // Includes the global email unique index on SQLite, which is not
             // the ON CONFLICT target. Roll back before the caller continues.
             Err(err) => return rollback_then(tx, conflict_on_unique(err)).await,
         };
         let Some(row) = row else {
-            return rollback_then(tx, StoreError::AccountConflict).await;
+            let err = if let Some(id) = target
+                && sqlx::query("SELECT 1 FROM accounts WHERE id = $1 AND tenant = $2")
+                    .bind(&id.0)
+                    .bind(self.tenant())
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .is_none()
+            {
+                StoreError::AccountDeleted
+            } else {
+                StoreError::AccountConflict
+            };
+            return rollback_then(tx, err).await;
         };
         let id: String = row.try_get("id")?;
         // `id != new_id` means the statement updated an existing row. A
@@ -305,12 +368,15 @@ impl Store {
         &self,
         email: &str,
         password: &SecretString,
+        target: Option<&AccountId>,
     ) -> Result<ObservedPassword> {
         let row = sqlx::query(
-            "SELECT provider, password_ciphertext FROM accounts WHERE email = $1 AND tenant = $2",
+            "SELECT provider, password_ciphertext FROM accounts \
+             WHERE email = $1 AND tenant = $2 AND id = COALESCE($3, id)",
         )
         .bind(email)
         .bind(self.tenant())
+        .bind(target.map(|id| id.0.as_str()))
         .fetch_optional(&self.pool)
         .await?;
         let Some(row) = row else {
@@ -359,6 +425,34 @@ impl Store {
         account: &OAuthAccount<'_>,
         tokens: &UpstreamTokens,
     ) -> Result<Account> {
+        self.write_oauth_account(account, tokens, None).await
+    }
+
+    /// As [`Store::upsert_oauth_account`], but only updates `id` and never
+    /// creates an account.
+    ///
+    /// # Errors
+    ///
+    /// The upsert errors still apply, including [`StoreError::AccountConflict`]
+    /// if another account holds the address. If the provider and subject no
+    /// longer identify `id` in this tenant, returns [`StoreError::AccountDeleted`]
+    /// and writes no account or tokens.
+    pub async fn reconnect_oauth_account(
+        &self,
+        id: &AccountId,
+        account: &OAuthAccount<'_>,
+        tokens: &UpstreamTokens,
+    ) -> Result<Account> {
+        self.write_oauth_account(account, tokens, Some(id)).await
+    }
+
+    /// Stores OAuth tokens, updating only `target` when one was found at admission.
+    async fn write_oauth_account(
+        &self,
+        account: &OAuthAccount<'_>,
+        tokens: &UpstreamTokens,
+        target: Option<&AccountId>,
+    ) -> Result<Account> {
         if !account.provider.is_oauth() {
             return Err(StoreError::InvalidInput("not an OAuth provider"));
         }
@@ -392,6 +486,9 @@ impl Store {
             if by_email.as_ref().is_some_and(|other| *other != id) {
                 return rollback_then(tx, StoreError::AccountConflict).await;
             }
+            if target.is_some_and(|target| target.0 != id) {
+                return rollback_then(tx, StoreError::AccountDeleted).await;
+            }
             let updated =
                 sqlx::query("UPDATE accounts SET email = $1, updated_at = $2 WHERE id = $3")
                     .bind(&email)
@@ -412,6 +509,9 @@ impl Store {
         } else {
             if by_email.is_some() {
                 return rollback_then(tx, StoreError::AccountConflict).await;
+            }
+            if target.is_some() {
+                return rollback_then(tx, StoreError::AccountDeleted).await;
             }
             let id = uuid::Uuid::new_v4().to_string();
             if let Err(err) = sqlx::query(

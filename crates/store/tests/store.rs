@@ -84,6 +84,15 @@ async fn exercise_accounts(store: &Store) {
     let creds = store.credentials(&account.id).await.unwrap().unwrap();
     assert_eq!(creds.password.expose_secret(), "newpassword");
 
+    let reconnected = store
+        .reconnect_imap_account(&account.id, &email, &secret("reconnected"), Some("icloud"))
+        .await
+        .unwrap();
+    assert_eq!(reconnected.id, account.id);
+    let creds = store.credentials(&account.id).await.unwrap().unwrap();
+    assert_eq!(creds.password.expose_secret(), "reconnected");
+    assert_eq!(creds.imap_server.as_deref(), Some("icloud"));
+
     assert!(store.delete_account(&account.id).await.unwrap());
     assert!(store.credentials(&account.id).await.unwrap().is_none());
     assert!(!store.delete_account(&account.id).await.unwrap());
@@ -1969,8 +1978,8 @@ async fn postgres_writers_take_the_accounts_row_before_its_sessions() {
         "SELECT id_hash FROM account_sessions WHERE account_id = $1 FOR UPDATE NOWAIT",
         "SELECT account_id FROM upstream_tokens WHERE account_id = $1 FOR UPDATE NOWAIT",
     ];
-    for which in 0..3 {
-        // Writer 1 reconnects an IMAP account, the others an Outlook one.
+    for which in 0..5 {
+        let imap = matches!(which, 1 | 3);
         let email = format!("{}@example.com", unique("reconnect"));
         let subject = unique("subject");
         let outlook = OAuthAccount {
@@ -1978,7 +1987,7 @@ async fn postgres_writers_take_the_accounts_row_before_its_sessions() {
             subject: &subject,
             email: &email,
         };
-        let a = if which == 1 {
+        let a = if imap {
             let password = secret("pw-1");
             let imap = store.upsert_imap_account_ending_sessions(&email, &password, None);
             imap.await.unwrap().account.id
@@ -2007,8 +2016,16 @@ async fn postgres_writers_take_the_accounts_row_before_its_sessions() {
                     .upsert_imap_account_ending_sessions(&email, &secret("pw-2"), None)
                     .await
                     .map(drop),
-                _ => writer
+                2 => writer
                     .upsert_oauth_account(&outlook, &tokens)
+                    .await
+                    .map(drop),
+                3 => writer
+                    .reconnect_imap_account_ending_sessions(&id, &email, &secret("pw-2"), None)
+                    .await
+                    .map(drop),
+                _ => writer
+                    .reconnect_oauth_account(&id, &outlook, &tokens)
                     .await
                     .map(drop),
             }
@@ -2197,52 +2214,70 @@ async fn postgres_a_reconnect_behind_its_accounts_deletion_saves_nothing() {
         access_expires_at: None,
         scope: "Mail.Read".to_owned(),
     };
-    let email = format!("{}@example.com", unique("deleted"));
-    let subject = unique("subject");
-    let outlook = OAuthAccount {
-        provider: Provider::Graph,
-        subject: &subject,
-        email: &email,
-    };
-    let a = store
-        .upsert_oauth_account(&outlook, &tokens)
-        .await
-        .unwrap()
-        .id;
-    // The lock that `delete_account` takes on the row before it deletes it.
-    let hold = "SELECT 1 FROM accounts WHERE id = $1 FOR NO KEY UPDATE";
-    let (mut gate, pid) = lock_gate(&store, hold, &a).await;
-    let task = {
-        let (writer, email, subject, tokens) = (
-            store.clone(),
-            email.clone(),
-            subject.clone(),
-            tokens.clone(),
-        );
-        tokio::spawn(async move {
+    for which in 0..3 {
+        let email = format!("{}@example.com", unique("deleted"));
+        let subject = unique("subject");
+        let outlook = OAuthAccount {
+            provider: Provider::Graph,
+            subject: &subject,
+            email: &email,
+        };
+        let a = if which == 2 {
+            store
+                .upsert_account(&email, &secret("pw-1"))
+                .await
+                .unwrap()
+                .id
+        } else {
+            store
+                .upsert_oauth_account(&outlook, &tokens)
+                .await
+                .unwrap()
+                .id
+        };
+        // The lock that `delete_account` takes on the row before it deletes it.
+        let hold = "SELECT 1 FROM accounts WHERE id = $1 FOR NO KEY UPDATE";
+        let (mut gate, pid) = lock_gate(&store, hold, &a).await;
+        let (writer, address, id, tokens) =
+            (store.clone(), email.clone(), a.clone(), tokens.clone());
+        let task = tokio::spawn(async move {
             let outlook = OAuthAccount {
                 provider: Provider::Graph,
                 subject: &subject,
-                email: &email,
+                email: &address,
             };
-            writer.upsert_oauth_account(&outlook, &tokens).await
-        })
-    };
-    assert!(
-        waits_for(&store, pid).await,
-        "the reconnect never waited for the deletion"
-    );
-    sqlx::query("DELETE FROM accounts WHERE id = $1")
-        .bind(&a.0)
-        .execute(&mut *gate)
-        .await
-        .unwrap();
-    gate.commit().await.unwrap();
-    let err = task.await.unwrap().unwrap_err();
-    assert!(matches!(err, StoreError::AccountDeleted), "{err:?}");
-    assert!(store.account(&a).await.unwrap().is_none());
-    let again = store.upsert_oauth_account(&outlook, &tokens).await.unwrap();
-    assert_ne!(again.id, a);
+            match which {
+                0 => writer
+                    .upsert_oauth_account(&outlook, &tokens)
+                    .await
+                    .map(drop),
+                1 => writer
+                    .reconnect_oauth_account(&id, &outlook, &tokens)
+                    .await
+                    .map(drop),
+                _ => writer
+                    .reconnect_imap_account_ending_sessions(&id, &address, &secret("pw-2"), None)
+                    .await
+                    .map(drop),
+            }
+        });
+        assert!(
+            waits_for(&store, pid).await,
+            "writer {which} never waited for the deletion"
+        );
+        sqlx::query("DELETE FROM accounts WHERE id = $1")
+            .bind(&a.0)
+            .execute(&mut *gate)
+            .await
+            .unwrap();
+        gate.commit().await.unwrap();
+        let err = task.await.unwrap().unwrap_err();
+        assert!(
+            matches!(err, StoreError::AccountDeleted),
+            "writer {which}: {err:?}"
+        );
+        assert!(store.find_account(&email).await.unwrap().is_none());
+    }
 }
 
 /// A token save that waits behind its account's deletion finds no account
@@ -2662,6 +2697,7 @@ async fn exercise_writes_for_a_deleted_account(store: &Store) {
         absolute: Duration::from_hours(12),
     };
     let a = mailbox(store, "deleted").await;
+    let email = store.account(&a).await.unwrap().unwrap().email;
     let token = unique("token");
     store.create_session(&token, &a, ttl).await.unwrap();
     let again = store.create_session(&token, &a, ttl).await;
@@ -2682,6 +2718,141 @@ async fn exercise_writes_for_a_deleted_account(store: &Store) {
     );
     let code = store.save_code(&unique("code"), &grant, MINUTE).await;
     assert!(matches!(code, Err(StoreError::AccountDeleted)), "{code:?}");
+
+    let tokens = UpstreamTokens {
+        refresh_token: secret("refresh"),
+        access_token: None,
+        access_expires_at: None,
+        scope: "Mail.Read".to_owned(),
+    };
+    let stale = UpstreamTokens {
+        refresh_token: secret("stale"),
+        ..tokens.clone()
+    };
+    let outlook = OAuthAccount {
+        provider: Provider::Graph,
+        subject: &unique("subject"),
+        email: &email,
+    };
+    let removed = store.upsert_oauth_account(&outlook, &tokens).await.unwrap();
+    assert!(store.delete_account(&removed.id).await.unwrap());
+
+    let password = secret("stale-pw");
+    let imap_reconnects_fail = async || {
+        for result in [
+            store
+                .reconnect_imap_account(&a, &email, &password, None)
+                .await
+                .map(drop),
+            store
+                .reconnect_imap_account_ending_sessions(&a, &email, &password, None)
+                .await
+                .map(drop),
+        ] {
+            assert!(
+                matches!(result, Err(StoreError::AccountDeleted)),
+                "{result:?}"
+            );
+        }
+    };
+    imap_reconnects_fail().await;
+    let result = store
+        .reconnect_oauth_account(&removed.id, &outlook, &stale)
+        .await;
+    assert!(
+        matches!(result, Err(StoreError::AccountDeleted)),
+        "{result:?}"
+    );
+    assert!(store.find_account(&email).await.unwrap().is_none());
+    assert!(store.upstream_tokens(&removed.id).await.unwrap().is_none());
+    assert!(store.session(&token, ttl).await.unwrap().is_none());
+
+    let other_subject = unique("other");
+    for (provider, subject) in [
+        (outlook.provider, outlook.subject),
+        (outlook.provider, &other_subject),
+        (Provider::Gmail, outlook.subject),
+    ] {
+        let identity = OAuthAccount {
+            provider,
+            subject,
+            email: &email,
+        };
+        let replacement = store
+            .upsert_oauth_account(&identity, &tokens)
+            .await
+            .unwrap();
+        store
+            .create_session(&token, &replacement.id, ttl)
+            .await
+            .unwrap();
+        let err = store
+            .reconnect_oauth_account(&removed.id, &outlook, &stale)
+            .await
+            .unwrap_err();
+        if provider == outlook.provider && subject == outlook.subject {
+            assert!(matches!(err, StoreError::AccountDeleted), "{err:?}");
+        } else {
+            assert!(matches!(err, StoreError::AccountConflict), "{err:?}");
+        }
+        imap_reconnects_fail().await;
+        let result = store
+            .reconnect_imap_account(&replacement.id, &email, &password, None)
+            .await;
+        assert!(
+            matches!(result, Err(StoreError::AccountConflict)),
+            "{result:?}"
+        );
+        let stored = store
+            .upstream_tokens(&replacement.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.tokens.refresh_token.expose_secret(), "refresh");
+        assert!(store.credentials(&replacement.id).await.unwrap().is_none());
+        assert_eq!(
+            store.session(&token, ttl).await.unwrap(),
+            Some(replacement.clone())
+        );
+        assert!(store.delete_account(&replacement.id).await.unwrap());
+    }
+
+    let replacement = store
+        .upsert_imap_account(&email, &secret("replacement"), Some("icloud"))
+        .await
+        .unwrap();
+    store
+        .create_session(&token, &replacement.id, ttl)
+        .await
+        .unwrap();
+    imap_reconnects_fail().await;
+    let other = store.for_tenant(&unique("tenant"));
+    let result = other
+        .reconnect_imap_account(&replacement.id, &email, &password, None)
+        .await;
+    assert!(
+        matches!(result, Err(StoreError::AccountDeleted)),
+        "{result:?}"
+    );
+    let creds = store.credentials(&replacement.id).await.unwrap().unwrap();
+    assert_eq!(creds.password.expose_secret(), "replacement");
+    assert_eq!(creds.imap_server.as_deref(), Some("icloud"));
+
+    PASSWORD.set(store, &replacement.id.0, "v3.AAAA").await;
+    imap_reconnects_fail().await;
+    assert_eq!(PASSWORD.get(store, &replacement.id.0).await, "v3.AAAA");
+    assert!(
+        store
+            .upstream_tokens(&replacement.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        store.session(&token, ttl).await.unwrap(),
+        Some(replacement.clone())
+    );
+    assert!(store.delete_account(&replacement.id).await.unwrap());
 }
 
 #[tokio::test]

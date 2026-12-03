@@ -224,7 +224,8 @@ pub trait UsageHook: Send + Sync + 'static {
     /// Microsoft or Google sign-in, including one an embedding started for
     /// one of its tenants. It runs once the password or the provider's
     /// answer has been checked. Signing in again to a mailbox the tenant
-    /// has doesn't run it.
+    /// has doesn't run it. With a hook installed, signing in again stores
+    /// only into that mailbox. If it was deleted meanwhile, nothing is stored.
     ///
     /// A [`Refusal`] stops the sign-in before anything is stored, and the
     /// person sees its message. The check and the insert are not atomic:
@@ -336,42 +337,56 @@ pub trait UsageHook: Send + Sync + 'static {
     }
 }
 
-/// The usage hook's refusal of a sign-in that would store the mailbox
-/// `email` in `store`'s tenant. `None` without a hook, when the tenant
-/// already has an account with that address or, for a Microsoft or Google
-/// mailbox, with the provider's `subject`, or when the hook allows it.
-pub async fn refusal(
+/// Whether a sign-in can store a mailbox and, for a reconnect, which one.
+pub enum Admission {
+    /// Update only the account found in the tenant.
+    Reconnect(AccountId),
+    /// The hook allowed a new mailbox, or there is no hook.
+    Add,
+    /// The hook refused a new mailbox.
+    Refused(Refusal),
+}
+
+/// Checks the existing address or provider subject before asking the hook.
+/// Without a hook, allows an upsert without looking for an account.
+///
+/// # Errors
+///
+/// Returns a storage error if an account lookup fails.
+pub async fn admission(
     state: &AuthState,
     store: &Store,
     email: &str,
     provider: Provider,
     subject: Option<&str>,
-) -> Result<Option<Refusal>, StoreError> {
+) -> Result<Admission, StoreError> {
     let Some(hook) = state.usage_hook() else {
-        return Ok(None);
+        return Ok(Admission::Add);
     };
     let email = email.trim().to_lowercase();
-    if store.find_account(&email).await?.is_some() {
-        return Ok(None);
+    if let Some(account) = store.find_account(&email).await? {
+        return Ok(Admission::Reconnect(account.id));
     }
     if let Some(subject) = subject
-        && store.account_by_subject(provider, subject).await?.is_some()
+        && let Some(account) = store.account_by_subject(provider, subject).await?
     {
-        return Ok(None);
+        return Ok(Admission::Reconnect(account.id));
     }
     let mailbox = NewMailbox {
         tenant: store.tenant(),
         email: &email,
         provider,
     };
-    let refusal = hook.before_connect(mailbox).await.err();
-    if refusal.is_some() {
-        tracing::info!(
-            provider = provider.as_str(),
-            "the usage hook refused a new mailbox"
-        );
-    }
-    Ok(refusal)
+    Ok(match hook.before_connect(mailbox).await {
+        Ok(()) => Admission::Add,
+        Err(refusal) => {
+            tracing::info!(
+                provider = provider.as_str(),
+                "the usage hook refused a new mailbox"
+            );
+            Admission::Refused(refusal)
+        }
+    })
 }
 
 #[cfg(test)]

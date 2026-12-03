@@ -198,10 +198,33 @@ async fn exercise_oauth_accounts(store: &Store) {
         .unwrap_err();
     assert!(matches!(err, StoreError::AccountConflict), "{err:?}");
 
-    // A changed address at the provider follows the subject.
-    let renamed = format!("{}@outlook.com", unique("renamed"));
+    // A reconnect follows the subject to a free address, not an occupied one.
+    let renamed = format!("{}@example.com", unique("renamed"));
+    for provider in [Provider::Graph, Provider::Gmail] {
+        let other = OAuthAccount {
+            provider,
+            subject: &unique("other"),
+            email: &renamed,
+        };
+        let holder = store
+            .upsert_oauth_account(&other, &tokens("holder"))
+            .await
+            .unwrap();
+        let reconnect = OAuthAccount {
+            provider: Provider::Graph,
+            subject: &subject,
+            email: &renamed,
+        };
+        let err = store
+            .reconnect_oauth_account(&account.id, &reconnect, &tokens("x"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StoreError::AccountConflict), "{err:?}");
+        assert!(store.delete_account(&holder.id).await.unwrap());
+    }
     let moved = store
-        .upsert_oauth_account(
+        .reconnect_oauth_account(
+            &account.id,
             &OAuthAccount {
                 provider: Provider::Graph,
                 subject: &subject,
@@ -213,6 +236,8 @@ async fn exercise_oauth_accounts(store: &Store) {
         .unwrap();
     assert_eq!(moved.id, account.id);
     assert_eq!(moved.email, renamed);
+    let stored = store.upstream_tokens(&moved.id).await.unwrap().unwrap();
+    assert_eq!(stored.tokens.refresh_token.expose_secret(), "refresh-4");
 
     assert!(store.delete_account(&account.id).await.unwrap());
     assert!(store.upstream_tokens(&account.id).await.unwrap().is_none());

@@ -741,13 +741,14 @@ pub async fn update_password(
         };
     match state
         .store()
-        .upsert_imap_account(&account.email, &password, Some(server.id.id()))
+        .reconnect_imap_account(&account.id, &account.email, &password, Some(server.id.id()))
         .await
     {
         Ok(_) => {}
         Err(postkeep_store::StoreError::AccountConflict) => {
             return failed(CONNECTED_ANOTHER_WAY).await;
         }
+        Err(postkeep_store::StoreError::AccountDeleted) => return pages::account_deleted(),
         Err(err) => {
             tracing::error!(error = %err, "storage error");
             return pages::server_error();

@@ -582,7 +582,7 @@ pub async fn check_credentials(
 /// [`check_credentials`] accepted. If the address would be a new mailbox,
 /// the usage hook is asked first. `Err` is the page to show instead: the
 /// form from `retry` with the hook's refusal or [`CONNECTED_ANOTHER_WAY`],
-/// or a server error.
+/// an account-deleted page, or a server error.
 pub async fn store_imap_account(
     state: &AuthState,
     email: &str,
@@ -591,14 +591,19 @@ pub async fn store_imap_account(
     retry: impl Fn(&SignInError) -> Response,
 ) -> Result<UpsertedImapAccount, Box<Response>> {
     let store = state.store();
-    let stored = match usage::refusal(state, store, email, Provider::Imap, None).await {
-        Ok(None) => {
-            let server = Some(server.id.id());
+    let server = Some(server.id.id());
+    let stored = match usage::admission(state, store, email, Provider::Imap, None).await {
+        Ok(usage::Admission::Reconnect(id)) => {
+            store
+                .reconnect_imap_account_ending_sessions(&id, email, password, server)
+                .await
+        }
+        Ok(usage::Admission::Add) => {
             store
                 .upsert_imap_account_ending_sessions(email, password, server)
                 .await
         }
-        Ok(Some(refusal)) => {
+        Ok(usage::Admission::Refused(refusal)) => {
             return Err(Box::new(retry(&SignInError::form(refusal.message()))));
         }
         Err(err) => Err(err),
@@ -608,6 +613,7 @@ pub async fn store_imap_account(
         Err(StoreError::AccountConflict) => {
             Err(Box::new(retry(&SignInError::form(CONNECTED_ANOTHER_WAY))))
         }
+        Err(StoreError::AccountDeleted) => Err(Box::new(pages::account_deleted())),
         Err(err) => {
             tracing::error!(error = %err, "storage error");
             Err(Box::new(pages::server_error()))

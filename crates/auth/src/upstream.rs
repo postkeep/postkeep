@@ -387,32 +387,31 @@ async fn finish_accepted(
     };
     let mail_provider = provider.mail_provider();
     let subject = Some(identity.subject.as_str());
-    match usage::refusal(state, &store, &identity.email, mail_provider, subject).await {
-        Ok(None) => {}
-        Ok(Some(refusal)) => {
-            revoke_unused().await;
-            return pages::message(
-                StatusCode::FORBIDDEN,
-                "This mailbox can't be added",
-                refusal.message(),
-            );
-        }
-        Err(err) => {
-            tracing::error!(error = %err, "storage error");
-            return pages::server_error();
-        }
-    }
-    let account = match store
-        .upsert_oauth_account(
-            &OAuthAccount {
-                provider: mail_provider,
-                subject: &identity.subject,
-                email: &identity.email,
-            },
-            &tokens,
-        )
-        .await
-    {
+    let oauth = OAuthAccount {
+        provider: mail_provider,
+        subject: &identity.subject,
+        email: &identity.email,
+    };
+    let stored =
+        match usage::admission(state, &store, &identity.email, mail_provider, subject).await {
+            Ok(usage::Admission::Reconnect(id)) => {
+                store.reconnect_oauth_account(&id, &oauth, &tokens).await
+            }
+            Ok(usage::Admission::Add) => store.upsert_oauth_account(&oauth, &tokens).await,
+            Ok(usage::Admission::Refused(refusal)) => {
+                revoke_unused().await;
+                return pages::message(
+                    StatusCode::FORBIDDEN,
+                    "This mailbox can't be added",
+                    refusal.message(),
+                );
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "storage error");
+                return pages::server_error();
+            }
+        };
+    let account = match stored {
         Ok(account) => account,
         Err(StoreError::AccountConflict) => {
             revoke_unused().await;

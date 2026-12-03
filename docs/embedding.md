@@ -441,6 +441,8 @@ errors into tool errors.
   (the body of a public `503`).
 - `UsageHook::before_connect` and the insert after it are not atomic: two
   sign-ins at the same moment can both pass.
+  With a hook installed, signing in again stores only into the mailbox found;
+  if it was deleted meanwhile, the sign-in stores nothing.
 - `UsageHook::outbox_ceilings` also sets how many of a mailbox's filter
   rules count (`OutboxCeilings::with_max_filter_rules`). The watchers ask
   once per batch of new mail and judge it with the answer. So a hook that
