@@ -367,9 +367,8 @@ after a process starts, so such a build then reads none of them.
 ## Holding sends for the user's yes
 
 An embedding's `UsageHook::holds` answers whether a call waits for the
-user's yes. The default answers no. Only tools that can hold a call ask:
-`send_message` and `reply_to_message`, after their address checks and only
-without `hold_id`. The question carries the whole `ToolCall`, so the hook
+user's yes. The default answers no. `send_message` and `reply_to_message`
+ask after their address checks and only without `hold_id`. The question carries the whole `ToolCall`, so the hook
 can decide by caller or tenant without keeping its own list of tool names.
 The tool schema caps the number of files (`maxItems` on `attachments`);
 postkeep checks the count before decoding files or asking `holds`.
@@ -399,6 +398,15 @@ Scripts must check `status`: a held answer is not a sent message. The
 holding call never asks `before_send`, and `after_call` hears `Done` with
 `CallEnd::held`. Only a matching, single-use confirming call asks
 `before_send`; a later refusal or failure uses the hold up too.
+
+`delete_message` asks before a non-dry-run call with `ids` (even one), a
+`selection` that lists messages to delete, or `permanent: true`. A held delete
+returns zero change counts and the same hold fields. A selection holds one page of matches; the hook sees
+only the arguments, while the fingerprint covers those matches too. If the page
+changes before confirmation, hold again and ask again. Sends and deletes share
+the cap. An embedder deciding by tool name should answer for a bulk
+`move_message` as it would for a bulk `delete_message`: yes refuses a move to
+the trash (even a dry run), rather than holding it.
 
 Keep the app's own confirmation prompt on. An agent can make both calls,
 so a hold is not proof that the user said yes. An app may ask at both calls;

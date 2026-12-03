@@ -92,6 +92,16 @@ impl SpecialUse {
         }
     }
 
+    /// Chooses a configured name, or the selectable folder for this role in a LIST result.
+    #[must_use]
+    pub fn resolve_in<'a>(
+        self,
+        folders: &'a [Folder],
+        configured: Option<&'a str>,
+    ) -> Option<&'a str> {
+        configured.or_else(|| pick(folders, self).map(|folder| folder.name.as_str()))
+    }
+
     /// Conventional folder names, used when the server does not advertise
     /// special-use attributes. iCloud's names come first.
     const fn fallback_names(self) -> &'static [&'static str] {
@@ -161,12 +171,13 @@ pub(super) async fn resolve(
     role: SpecialUse,
     configured: Option<&str>,
 ) -> Result<String> {
-    if let Some(name) = configured {
-        return Ok(name.to_owned());
-    }
-    let folders = list(conn).await?;
-    pick(&folders, role)
-        .map(|folder| folder.name.clone())
+    let folders = if configured.is_some() {
+        Vec::new()
+    } else {
+        list(conn).await?
+    };
+    role.resolve_in(&folders, configured)
+        .map(str::to_owned)
         .ok_or_else(|| Error::FolderNotFound(format!("no {role:?} folder found")))
 }
 

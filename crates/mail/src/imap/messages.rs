@@ -397,6 +397,22 @@ pub(super) async fn move_messages(
     .await
 }
 
+/// Checks the account's permanent-delete policy without opening a session.
+///
+/// # Errors
+///
+/// Returns [`Error::InvalidInput`] if permanent deletion is disabled.
+pub fn check_permanent_delete(permanent_delete: bool) -> Result<()> {
+    if !permanent_delete {
+        return Err(Error::invalid(
+            "On Gmail, a permanent delete would only remove this folder's label and keep the \
+             message in All Mail. Delete without `permanent` to move it to the trash, which \
+             Gmail empties after 30 days.",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) async fn delete(
     conn: &mut Conn,
     capabilities: &Capabilities,
@@ -406,13 +422,7 @@ pub(super) async fn delete(
     uid_validity: Option<u32>,
     phase: &mut WritePhase,
 ) -> Result<Option<u32>> {
-    if !permanent_delete {
-        return Err(Error::invalid(
-            "On Gmail, a permanent delete would only remove this folder's label and keep the \
-             message in All Mail. Delete without `permanent` to move it to the trash, which \
-             Gmail empties after 30 days.",
-        ));
-    }
+    check_permanent_delete(permanent_delete)?;
     let changed = find_messages(conn, folder, &[uid], uid_validity, Check::Exists).await?;
     let seen = changed.single(folder, uid)?;
     ensure_single_expunge(conn, capabilities, &[uid]).await?;
@@ -508,7 +518,7 @@ pub(super) async fn transfer(
         ..Progress::default()
     });
     let target = query::imap_string(&utf7::encode(destination), Literals::Unsupported)?;
-    let moving = capabilities.has_str("MOVE");
+    let moving = supports_uid_move(capabilities);
     let verb = if moving { "MOVE" } else { "COPY" };
     let done = &progress.changed.done;
     let mut overhead = format!("UID {verb}  {target}").len();
@@ -648,6 +658,14 @@ fn copy_uids(codes: &[ResponseCode<'_>]) -> (Option<u32>, HashMap<Uid, Uid>) {
     (validity, pairs)
 }
 
+pub(super) fn supports_uid_expunge(capabilities: &Capabilities) -> bool {
+    capabilities.has_str("UIDPLUS")
+}
+
+pub(super) fn supports_uid_move(capabilities: &Capabilities) -> bool {
+    capabilities.has_str("MOVE")
+}
+
 /// Marks our UIDs `\Deleted` and expunges them. Callers check
 /// [`ensure_single_expunge`] first. Without UIDPLUS, a second check narrows
 /// the gap to one round trip before EXPUNGE; it cannot close that race.
@@ -664,7 +682,7 @@ async fn expunge(
     if let Some(phase) = phase {
         *phase = WritePhase::Dirty;
     }
-    if capabilities.has_str("UIDPLUS") {
+    if supports_uid_expunge(capabilities) {
         for set in uid_sets(uids, "UID EXPUNGE ".len())? {
             run_until_done(conn, &format!("UID EXPUNGE {set}"), |_| {}).await?;
         }
@@ -684,7 +702,7 @@ async fn ensure_single_expunge(
     capabilities: &Capabilities,
     uids: &[Uid],
 ) -> Result<()> {
-    if capabilities.has_str("UIDPLUS") {
+    if supports_uid_expunge(capabilities) {
         return Ok(());
     }
     let deleted = search_uids(conn, "UID SEARCH DELETED").await?;

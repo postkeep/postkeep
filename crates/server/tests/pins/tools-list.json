@@ -337,7 +337,7 @@
       {
         "name": "delete_message",
         "title": "Delete message",
-        "description": "Delete messages: moves them to the trash, or removes one for good with permanent=true (not on Gmail; cannot be undone; confirm with the user first). When trashing, use the new ids in new_ids; for unmapped_ids, search the trash.",
+        "description": "Delete messages: moves them to the trash, or removes one for good with permanent=true (not on Gmail; cannot be undone; confirm with the user first). When trashing, use the new ids in new_ids; for unmapped_ids, search the trash. Where the user confirms deletes, a non-dry-run call with ids (even one), a selection that lists messages to delete, or permanent=true answers hold_id and next and deletes nothing: call again with the same arguments and that hold_id only after the user has been told what it deletes and said yes to it; a request to delete is not a yes.",
         "inputSchema": {
           "$schema": "https://json-schema.org/draft/2020-12/schema",
           "additionalProperties": false,
@@ -350,6 +350,14 @@
             "folder": {
               "default": null,
               "description": "Deprecated: folder of the message, with `uid` (IMAP accounts only). Use `id` instead.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "hold_id": {
+              "default": null,
+              "description": "Only where the user confirms deletes: the hold_id of a held answer, to make that delete once the user has been told what it deletes and said yes to it; a request to delete is not a yes. Pass it with exactly the same other arguments as the call that held it.",
               "type": [
                 "string",
                 "null"
@@ -484,6 +492,20 @@
               "$ref": "#/$defs/Counts",
               "description": "How many messages got each outcome (in a dry run, would get it). A selection counts only the messages it listed in this call."
             },
+            "expires_at": {
+              "description": "When the hold ends, in RFC 3339.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "hold_id": {
+              "description": "A held call's single-use handle.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "messages": {
               "description": "With ids or a selection: the messages that failed or weren't reached, by outcome and reason; every one with list_all.",
               "items": {
@@ -497,6 +519,13 @@
               },
               "description": "Old to new ids for messages given a new id after a move or trash. Returned by default for one message or when explicit `ids` yields at most 50 entries. Pass `list_all: true` on the original call for every entry or for a selection.",
               "type": "object"
+            },
+            "next": {
+              "description": "What the agent must show and ask before making the confirming call.",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "result": {
               "description": "What was done, or would be done in a dry run.",
@@ -1573,7 +1602,7 @@
       {
         "name": "move_message",
         "title": "Move message",
-        "description": "Move messages to another folder. To archive, move to the folder list_folders marks archive (All Mail on Gmail). Ids from current Outlook searches and Gmail ids (Sign in with Google) stay the same; on IMAP accounts, Gmail with an app password too, a moved message's old id finds nothing. Use the new ids in new_ids; for unmapped_ids, search the destination.",
+        "description": "Move messages to another folder. To archive, move to the folder list_folders marks archive (All Mail on Gmail). Ids from current Outlook searches and Gmail ids (Sign in with Google) stay the same; on IMAP accounts, Gmail with an app password too, a moved message's old id finds nothing. Use the new ids in new_ids; for unmapped_ids, search the destination. To move many to the trash, use delete_message.",
         "inputSchema": {
           "$schema": "https://json-schema.org/draft/2020-12/schema",
           "additionalProperties": false,
@@ -1960,7 +1989,7 @@
               ]
             },
             "hold_id": {
-              "description": "A held message's single-use handle.",
+              "description": "A held call's single-use handle.",
               "type": [
                 "string",
                 "null"
@@ -2384,7 +2413,7 @@
               ]
             },
             "hold_id": {
-              "description": "A held message's single-use handle.",
+              "description": "A held call's single-use handle.",
               "type": [
                 "string",
                 "null"

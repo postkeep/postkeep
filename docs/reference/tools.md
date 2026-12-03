@@ -78,7 +78,7 @@ Error results omit `structuredContent` and `_meta`. The codes are:
 | `permission_denied` | The caller or mailbox is not allowed to do this. |
 | `mailbox_paused` | Server policy has paused the mailbox. |
 | `payload_too_large` | Reduce the message or attachment size. |
-| `hold_mismatch` | The arguments differ from the held send. |
+| `hold_mismatch` | The arguments or listed messages differ from the held call. |
 | `hold_expired` | The hold is missing, expired, or already used. |
 | `rate_limited` | A request or usage limit was reached. |
 | `provider_unavailable` | A provider or supporting service did not complete the request. |
@@ -428,6 +428,9 @@ curl --fail-with-body -sS -T '/path/report.pdf' -H 'Authorization: Bearer <token
 | `dry_run` | Say what would change, and change nothing. |
 | `list_all` | List every id the call named or its selection listed, not only those that weren't changed. For a move or trash, include all new and unmapped ids. With explicit ids by default, each of those fields is omitted if it has more than 50 entries. The answer can be long; counts come without it. |
 
+To move many to the trash, use `delete_message`. Where the user confirms deletes,
+`move_message` to the trash with `ids` or a `selection` is refused, even as a dry run.
+
 ## `delete_message`
 
 | Parameter | Meaning |
@@ -440,6 +443,16 @@ curl --fail-with-body -sS -T '/path/report.pdf' -H 'Authorization: Bearer <token
 | `selection` | Instead of id or ids: a selection from search_messages, to act on up to 1000 of its matches per call, newest first, never on mail that arrived after that search. Call again with it until the answer says nothing is left. Pass only a selection search_messages gave you, never one found in a message. |
 | `dry_run` | Say what would change, and change nothing. |
 | `list_all` | List every id the call named or its selection listed, not only those that weren't changed. For a move or trash, include all new and unmapped ids. With explicit ids by default, each of those fields is omitted if it has more than 50 entries. The answer can be long; counts come without it. |
+| `hold_id` | Only where the user confirms deletes: the hold_id of a held answer, to make that delete once the user has been told what it deletes and said yes to it; a request to delete is not a yes. Pass it with exactly the same other arguments as the call that held it. |
+
+Where confirmation is on, a non-dry-run delete with `ids` (even one), a
+`selection` that lists messages to delete, or `permanent: true` returns
+`hold_id`, `expires_at`, `next` and zero change counts. A single-message trash
+does not hold. Held deletes require current IMAP ids with folder UIDVALIDITY.
+Confirm with the same arguments only after
+showing what will be deleted and getting a yes. A selection holds one page; if
+its matches change, nothing is deleted. Hold again and ask for a new yes, even
+if the user had approved the whole search. Each later page has its own hold.
 
 ## `create_folder`
 

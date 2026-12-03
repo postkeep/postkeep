@@ -507,26 +507,27 @@ notices.
   mailbox, the status shows the counts, and the rules can be listed and
   removed, by the agent or by the person on the account page, who can also
   turn them off.
-- **A held send is not proof of the user's yes.** Where an embedding holds
+- **A hold is not proof of the user's yes.** Where an embedding holds
   sends, it tells the agent to show the exact message and each attachment by
   name and size, and ask. A forward sends the original's files without the
   agent reading them; show the original and its files as well. An agent
   steered by mail can make both calls itself. Keep the app's confirmation
-  prompt on for `send_message`: the agent cannot answer it.
+  prompt on for sends and deletes: the agent cannot answer it.
 - **One call can move many messages to the trash.** An app's permission to
   call `delete_message` covers this too, as does permission to `move_message`
   with the trash as its destination, which is not marked destructive.
-  Trash can be undone; permanent deletion stays one message a call. Keep the
-  app's confirmation prompt on before `delete_message`: the agent cannot
-  answer that prompt.
+  Where an embedding holds bulk deletes, it can refuse bulk moves to the trash
+  too; a single-message move still works. Trash can be undone; permanent
+  deletion stays one message a call.
 - **A selection is a checksum, not a seal.** It catches a garbled search or
   one passed with another mailbox, but does only what a new search by the
   same caller would. A selection planted in mail can carry a working tag.
   The tool tells agents to pass only selections from `search_messages`.
   A selection can trash a whole folder over repeated calls: `delete_message`
   has the app's confirmation prompt; `move_message` to the trash is not
-  marked destructive and has no such prompt. Held sends do not hold either
-  tool's changes. Permanent deletion still takes one id, not a selection.
+  marked destructive and has no such prompt. A held selection delete verifies
+  the ids on its page again before acting; a mismatch requires another yes.
+  Permanent deletion still takes one id, not a selection.
 - **A draft keeps the recipients an agent gave it.** create_draft saves a
   draft's Bcc recipients, as mail apps do, and an agent reading untrusted
   mail could be steered to add one. Check a draft's recipients, Bcc

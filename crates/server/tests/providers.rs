@@ -986,6 +986,91 @@ async fn readable_body_limits(harness: &Harness, token: &str) {
 }
 
 #[tokio::test]
+async fn outlook_guards_localized_trash_by_path_and_id_without_relisting() {
+    struct Confirm;
+    impl postkeep_auth::UsageHook for Confirm {
+        fn holds<'a>(&'a self, call: postkeep_auth::ToolCall<'a>) -> postkeep_auth::HoldFuture<'a> {
+            Box::pin(std::future::ready(call.name == "move_message"))
+        }
+    }
+
+    let mut h = harness().await;
+    mock_microsoft_sign_in(&h.server).await;
+    let auth = AuthConfig::new(ORIGIN, app::MCP_PATH).unwrap();
+    h.app = app::router_with(
+        config(
+            auth,
+            app::RequestLimits::default(),
+            &h.watchers,
+            &h.upstream,
+            None,
+        ),
+        h.store.clone(),
+        NoImap,
+        CancellationToken::new(),
+        app::Extensions::new().usage_hook(Arc::new(Confirm)),
+    );
+    let token = h.sign_in("microsoft").await;
+    h.until_watchers_stop().await;
+    let tree_path = "/graph/v1.0/me/mailFolders";
+    let trash_path = "/graph/v1.0/me/mailFolders/deleteditems";
+    Mock::given(method("GET"))
+        .and(path(tree_path))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"value": [
+            {"id":"trash-id", "displayName":"Corbeille", "childFolderCount":0},
+            {"id":"projects-id", "displayName":"Projects", "childFolderCount":0},
+        ]})))
+        .expect(3)
+        .mount(&h.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(trash_path))
+        .and(query_param("$select", "id"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id":"trash-id"})))
+        .expect(3)
+        .mount(&h.server)
+        .await;
+    for (destination, refused) in [("Corbeille", true), ("trash-id", true), ("Projects", false)] {
+        let tree_before = request_count(&h.server, tree_path).await;
+        let trash_before = request_count(&h.server, trash_path).await;
+        if !refused {
+            graph_reads(
+                &h.server,
+                &[(0, "m1", Some(graph_state("m1", "inbox-id", true)))],
+            )
+            .await;
+            graph_batch(
+                &h.server,
+                vec![graph_change(
+                    0,
+                    "m1",
+                    "POST",
+                    &json!({"destinationId":"projects-id"}),
+                )],
+                vec![json!({"id":"0", "status":201, "body":{"id":"m1"}})],
+            )
+            .await;
+        }
+        let before = request_count(&h.server, "/graph/v1.0/$batch").await;
+        let result = h.call(&token, "move_message", json!({"ids":[postkeep::mailbox::id::provider_id(postkeep::mailbox::id::GRAPH_PREFIX, "m1")], "destination":destination})).await;
+        if refused {
+            assert!(
+                error_text(&result).contains("use delete_message with the same ids or selection"),
+                "{result}"
+            );
+            assert_eq!(request_count(&h.server, "/graph/v1.0/$batch").await, before);
+        } else {
+            assert_eq!(
+                result["structuredContent"]["counts"]["changed"], 1,
+                "{result}"
+            );
+        }
+        assert_eq!(request_count(&h.server, tree_path).await, tree_before + 1);
+        assert_eq!(request_count(&h.server, trash_path).await, trash_before + 1);
+    }
+}
+
+#[tokio::test]
 async fn outlook_accounts_work_through_graph() {
     let harness = harness().await;
     let server = &harness.server;
@@ -4277,7 +4362,10 @@ async fn gmail_accounts_work_through_the_gmail_api() {
                             ..Criteria::default()
                         },
                     },
-                    &Change::Move("Receipts".to_owned()),
+                    &Change::Move {
+                        name: "Receipts".to_owned(),
+                        refuse_trash: false,
+                    },
                     2,
                     std::time::Instant::now() + Duration::from_secs(2),
                 )

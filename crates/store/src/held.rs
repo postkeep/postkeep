@@ -27,12 +27,12 @@ pub struct HeldSend<'a> {
     pub arguments: &'a Value,
 }
 
-/// Whether a held call was taken for sending.
+/// Whether a confirming call took its hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeldSendMatch {
-    /// Taken once; only this caller may now send it.
+    /// Taken once; only the matching call may now proceed.
     Matched,
-    /// The arguments differ. The hold stays for another try.
+    /// The arguments or listed targets differ. The hold stays for another try.
     Differs,
     /// No live hold for this caller, app and mailbox, or already taken.
     Missing,
@@ -91,7 +91,7 @@ impl Store {
 
     /// Takes a live hold only if its caller, app, mailbox, tool and
     /// arguments match. A mismatch leaves it; whoever deletes a matching
-    /// row owns the send, so two concurrent takes cannot both match.
+    /// row may proceed, so two concurrent takes cannot both match.
     ///
     /// # Errors
     ///

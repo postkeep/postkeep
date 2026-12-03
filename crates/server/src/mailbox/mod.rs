@@ -491,7 +491,12 @@ pub enum Change {
         flagged: Option<bool>,
     },
     /// Move to this folder.
-    Move(String),
+    Move {
+        /// Destination folder.
+        name: String,
+        /// Refuse if the destination is the trash.
+        refuse_trash: bool,
+    },
     /// Move to the trash.
     Trash,
 }
@@ -499,7 +504,7 @@ pub enum Change {
 impl Change {
     fn already_reason(&self, permanent_delete: bool) -> String {
         match self {
-            Self::Move(_) => "already there".to_owned(),
+            Self::Move { .. } => "already there".to_owned(),
             Self::Trash => already_in_trash(permanent_delete).to_owned(),
             Self::Flags { read, flagged } => {
                 let states: Vec<_> = [
@@ -1145,15 +1150,63 @@ impl Mailbox {
         mode: Mode,
         deadline: Instant,
     ) -> MailboxResult<Vec<Outcome>> {
+        self.apply_with_confirmation(ids, ids_from, change, mode, deadline, false)
+            .await
+    }
+
+    pub(crate) async fn apply_with_confirmation(
+        &self,
+        ids: &[Selector],
+        ids_from: IdsFrom,
+        change: &Change,
+        mode: Mode,
+        deadline: Instant,
+        confirmed_delete: bool,
+    ) -> MailboxResult<Vec<Outcome>> {
         match self {
             Self::Graph(graph) => graph.apply(ids, ids_from, change, mode, deadline).await,
             Self::Gmail(gmail) => gmail.apply(ids, ids_from, change, mode, deadline).await,
-            Self::Imap(imap) => imap.apply(ids, ids_from, change, mode, deadline).await,
+            Self::Imap(imap) => {
+                imap.apply(ids, ids_from, change, mode, deadline, confirmed_delete)
+                    .await
+            }
+        }
+    }
+
+    /// Checks local refusals of permanent deletion without asking the provider.
+    pub fn deletable(&self, selector: &Selector) -> MailboxResult<()> {
+        match self {
+            Self::Gmail(gmail) => gmail.delete(selector).map(drop),
+            Self::Imap(imap) => {
+                let target = selector
+                    .imap()
+                    .map_err(|message| MailboxError::coded(ToolErrorCode::InvalidInput, message))?;
+                postkeep_mail::check_permanent_delete(imap.client.config().permanent_delete)?;
+                if target.uid_validity.is_none() {
+                    return Err(MailboxError::coded(
+                        ToolErrorCode::StaleId,
+                        "this message can't be checked against its folder's UIDVALIDITY, so it \
+                         isn't deleted for good; call search_messages again and use the id it \
+                         gives",
+                    ));
+                }
+                Ok(())
+            }
+            Self::Graph(_) => graph::GraphMailbox::message_id(selector).map(drop),
         }
     }
 
     /// Deletes one message for good, subject to the account's policy.
     pub async fn delete(&self, selector: &Selector) -> MailboxResult<String> {
+        self.delete_with_confirmation(selector, false).await
+    }
+
+    pub(crate) async fn delete_with_confirmation(
+        &self,
+        selector: &Selector,
+        confirmed_delete: bool,
+    ) -> MailboxResult<String> {
+        self.deletable(selector)?;
         match self {
             Self::Graph(graph) => graph.delete(selector).await,
             Self::Gmail(gmail) => gmail.delete(selector),
@@ -1161,17 +1214,11 @@ impl Mailbox {
                 let target = selector
                     .imap()
                     .map_err(|message| MailboxError::coded(ToolErrorCode::InvalidInput, message))?;
-                if target.uid_validity.is_none() && imap.client.config().permanent_delete {
-                    return Err(MailboxError::coded(
-                        ToolErrorCode::StaleId,
-                        "this message can't be checked against its folder's UIDVALIDITY, so it \
-                         isn't deleted for good; call search_messages again and use the id it \
-                         gives"
-                            .to_owned(),
-                    ));
-                }
                 let seen = imap
                     .session(async |session| {
+                        if confirmed_delete {
+                            session.require_uid_scoped_delete(DeleteMode::Permanent)?;
+                        }
                         session
                             .delete_message(
                                 &target.folder,
@@ -1487,7 +1534,7 @@ fn imap_keeps_folder(
     change: &Change,
 ) -> bool {
     source == Some(SpecialUse::All)
-        && matches!(change, Change::Move(_))
+        && matches!(change, Change::Move { .. })
         && !matches!(destination, Some(SpecialUse::Trash | SpecialUse::Junk))
 }
 
@@ -1502,21 +1549,33 @@ fn gmail_label<'a>(destination: &'a str, all: &Folder) -> Option<&'a str> {
     (!same_folder(destination, "INBOX") && !gmail_folder).then_some(destination)
 }
 
+pub(super) const BULK_TRASH_REFUSAL: &str = "Not moved: where the user confirms deletes, use \
+    delete_message with the same ids or selection to move many messages to the trash.";
+
 /// Resolve a change once, before any message changes, retaining LIST's roles.
 async fn imap_destination(
     session: &mut ImapSession,
     change: &Change,
+    configured_trash: Option<&str>,
 ) -> postkeep_mail::Result<(Option<String>, Vec<Folder>, bool)> {
     let is_gmail = session.is_gmail();
     match change {
         Change::Flags { .. } => Ok((None, Vec::new(), is_gmail)),
         Change::Trash => Ok((Some(session.trash_folder().await?), Vec::new(), is_gmail)),
-        Change::Move(name) => {
+        Change::Move { name, refuse_trash } => {
             let folders = session.list_folders().await?;
             let folder = folders
                 .iter()
                 .find(|folder| same_folder(&folder.name, name))
                 .ok_or_else(|| postkeep_mail::Error::FolderNotFound(name.clone()))?;
+            if *refuse_trash
+                && (folder.special_use == Some(SpecialUse::Trash)
+                    || SpecialUse::Trash
+                        .resolve_in(&folders, configured_trash)
+                        .is_some_and(|trash| same_folder(&folder.name, trash)))
+            {
+                return Err(MailError::InvalidInput(BULK_TRASH_REFUSAL.to_owned()));
+            }
             Ok((Some(folder.name.clone()), folders, is_gmail))
         }
     }
@@ -1541,7 +1600,12 @@ impl ImapMailbox {
         };
         let result = self
             .session_until(Some(deadline), async |session| {
-                let (destination, folders, _) = imap_destination(session, change).await?;
+                let (destination, folders, _) = imap_destination(
+                    session,
+                    change,
+                    self.client.config().trash_folder.as_deref(),
+                )
+                .await?;
                 let role = |name: &str| {
                     folders
                         .iter()
@@ -1629,6 +1693,7 @@ impl ImapMailbox {
         change: &Change,
         mode: Mode,
         deadline: Instant,
+        confirmed_delete: bool,
     ) -> MailboxResult<Vec<Outcome>> {
         let (targets, mut outcomes) = imap_targets(ids);
         if Instant::now() >= deadline || targets.iter().all(Option::is_none) {
@@ -1636,7 +1701,12 @@ impl ImapMailbox {
         }
         let (destination, folders, is_gmail) = match self
             .session_until(Some(deadline), async |session| {
-                imap_destination(session, change).await
+                imap_destination(
+                    session,
+                    change,
+                    self.client.config().trash_folder.as_deref(),
+                )
+                .await
             })
             .await
         {
@@ -1729,6 +1799,9 @@ impl ImapMailbox {
                                 Ok(changed)
                             }
                             (false, Mode::Act, Some(destination)) => {
+                                if confirmed_delete {
+                                    session.require_uid_scoped_delete(DeleteMode::Trash)?;
+                                }
                                 session
                                     .move_messages(
                                         &target.folder,
@@ -1755,6 +1828,16 @@ impl ImapMailbox {
                         }
                     })
                     .await;
+                // Before the first write a missing capability refuses the whole call.
+                // After a write, keep its outcome if a later session cannot write safely.
+                let result = match result {
+                    Err(error @ MailboxError::Mail(MailError::Unsupported(_)))
+                        if confirmed_delete && !sent =>
+                    {
+                        return Err(error);
+                    }
+                    result => result,
+                };
                 if matches!(result, Err(MailboxError::Deadline)) {
                     break;
                 }
@@ -2154,7 +2237,13 @@ mod tests {
                 assert_eq!(criteria.leaving_out(&change), Some(criteria));
             }
         }
-        for change in [Change::Move("Archive".to_owned()), Change::Trash] {
+        for change in [
+            Change::Move {
+                name: "Archive".to_owned(),
+                refuse_trash: false,
+            },
+            Change::Trash,
+        ] {
             let criteria = Criteria {
                 read: Some(false),
                 flagged: Some(true),
@@ -2241,7 +2330,10 @@ mod tests {
 
     #[test]
     fn imap_all_is_kept_for_moves_but_not_for_trash_or_junk() {
-        let change = Change::Move("Archive".to_owned());
+        let change = Change::Move {
+            name: "Archive".to_owned(),
+            refuse_trash: false,
+        };
         assert!(imap_keeps_folder(
             Some(SpecialUse::All),
             Some(SpecialUse::Archive),

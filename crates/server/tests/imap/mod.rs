@@ -1,8 +1,9 @@
 //! A scripted IMAP server on 127.0.0.1 for the tests that need a mailbox to
 //! answer.
 
-use std::sync::Arc;
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use postkeep_mail::{ImapSecurity, MailConfig, SmtpSecurity};
@@ -44,6 +45,22 @@ pub const ALL_FOLDER: u8 = 7;
 /// Report a smaller size than the message actually has.
 pub const UNDER_REPORTED_SIZE: u8 = 8;
 
+// A localised Trash, with a selection whose matches can change between calls.
+pub const TRASH: u8 = 11;
+pub const TRASH_ADDED: u8 = 12;
+pub const TRASH_SWAPPED: u8 = 13;
+pub const TRASH_EMPTY: u8 = 14;
+pub const TRASH_MORE: u8 = 15;
+pub const NO_TRASH: u8 = 16;
+pub const FALLBACK_TRASH: u8 = 17;
+pub const NO_UIDVALIDITY: u8 = 18;
+pub const TRASH_LEGACY: u8 = 19;
+pub const TRASH_MOVE: u8 = 20;
+pub const TRASH_UIDPLUS: u8 = 21;
+
+/// Mutation commands observed on the scripted connection, without their tags.
+pub type Mutations = Arc<Mutex<Vec<String>>>;
+
 /// A mail configuration pointing at an IMAP server on 127.0.0.1 that answers
 /// `LOGIN` with `NO [AUTHENTICATIONFAILED]`, `OK` or `NO [UNAVAILABLE]`, as
 /// `login` says, a search with the messages 1 to 3, and every other command
@@ -57,16 +74,18 @@ pub async fn scripted_mail(
     login: Arc<AtomicU8>,
     accepted: Arc<AtomicUsize>,
     inbox: Option<Arc<AtomicU32>>,
+    mutations: Option<Mutations>,
 ) -> MailConfig {
-    scripted_mail_counted(login, accepted, inbox, Arc::default()).await
+    scripted_mail_counted(login, accepted, inbox, Arc::default(), mutations).await
 }
 
-/// Like [`scripted_mail`], with a counter for every attempted login.
+/// Like [`scripted_mail`], with a counter for attempted logins and an optional mutation trace.
 pub async fn scripted_mail_counted(
     login: Arc<AtomicU8>,
     accepted: Arc<AtomicUsize>,
     inbox: Option<Arc<AtomicU32>>,
     attempts: Arc<AtomicUsize>,
+    mutations: Option<Mutations>,
 ) -> MailConfig {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
@@ -75,12 +94,15 @@ pub async fn scripted_mail_counted(
     mail.imap.port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
         let labels = Arc::new(AtomicUsize::new(0));
+        let moved = Arc::new(Mutex::new(BTreeSet::new()));
         loop {
             let (stream, _) = listener.accept().await.unwrap();
             let (login, accepted) = (Arc::clone(&login), Arc::clone(&accepted));
             let inbox = inbox.clone();
             let labels = Arc::clone(&labels);
+            let moved = Arc::clone(&moved);
             let attempts = Arc::clone(&attempts);
+            let mutations = mutations.clone();
             tokio::spawn(async move {
                 let (read, mut write) = stream.into_split();
                 let _ = write.write_all(b"* OK ready\r\n").await;
@@ -107,6 +129,15 @@ pub async fn scripted_mail_counted(
                     if line.contains(" LOGIN ") {
                         attempts.fetch_add(1, SeqCst);
                     }
+                    if let Some(mutations) = &mutations
+                        && let Some((_, command)) = line.split_once(' ')
+                        && matches!(
+                            command.trim_start_matches("UID ").split_whitespace().next(),
+                            Some("MOVE" | "COPY" | "STORE" | "EXPUNGE" | "CLOSE")
+                        )
+                    {
+                        mutations.lock().unwrap().push(command.to_owned());
+                    }
                     let tag = line.split(' ').next().unwrap_or("*");
                     let reply = match (line.contains(" LOGIN "), login.load(SeqCst)) {
                         (true, REJECT) => format!("{tag} NO [AUTHENTICATIONFAILED] Invalid\r\n"),
@@ -115,6 +146,7 @@ pub async fn scripted_mail_counted(
                             accepted.fetch_add(1, SeqCst);
                             format!("{tag} OK done\r\n")
                         }
+                        (_, mode @ TRASH..=TRASH_UIDPLUS) => trash_reply(tag, &line, mode, &moved),
                         (_, GMAIL) if line.contains(" CAPABILITY") => {
                             format!("* CAPABILITY IMAP4rev1 X-GM-EXT-1 MOVE\r\n{tag} OK done\r\n")
                         }
@@ -187,6 +219,83 @@ pub async fn scripted_mail_counted(
     mail
 }
 
+fn trash_reply(tag: &str, line: &str, mode: u8, moved: &Mutex<BTreeSet<u32>>) -> String {
+    let info = if line.contains(" CAPABILITY") {
+        let extensions = match mode {
+            TRASH_LEGACY => "",
+            TRASH_MOVE => " MOVE",
+            TRASH_UIDPLUS => " UIDPLUS",
+            _ => " UIDPLUS MOVE",
+        };
+        format!("* CAPABILITY IMAP4rev1{extensions}\r\n")
+    } else if line.contains(" LIST ") && mode == NO_TRASH {
+        "* LIST (\\Archive) \"/\" \"Archive\"\r\n".to_owned()
+    } else if line.contains(" LIST ") && mode == FALLBACK_TRASH {
+        "* LIST (\\NoSelect \\Trash) \"/\" \"Trash parent\"\r\n* LIST () \"/\" \"Trash\"\r\n"
+            .to_owned()
+    } else if line.contains(" LIST ") {
+        "* LIST (\\Trash) \"/\" \"Papierkorb\"\r\n* LIST () \"/\" \"INBOX\"\r\n\
+         * LIST () \"/\" \"Custom Trash\"\r\n"
+            .to_owned()
+    } else if line.contains(" SELECT ") && mode != NO_UIDVALIDITY {
+        "* OK [UIDVALIDITY 1] valid\r\n".to_owned()
+    } else if let Some((_, set)) = line.split_once(" UID SEARCH UID ") {
+        let present = match mode {
+            TRASH | NO_UIDVALIDITY | TRASH_LEGACY | TRASH_MOVE | TRASH_UIDPLUS => vec![1, 2],
+            TRASH_ADDED => vec![1, 2, 3],
+            TRASH_SWAPPED => vec![1, 3],
+            TRASH_MORE => (1..=u32::try_from(postkeep::tools::MOST_IDS).unwrap() + 3).collect(),
+            NO_TRASH => vec![3],
+            FALLBACK_TRASH => vec![4],
+            TRASH_EMPTY => Vec::new(),
+            _ => unreachable!("not a trash test mode"),
+        };
+        let requested: BTreeSet<_> = uid_set(set).collect();
+        let moved = moved.lock().unwrap();
+        let mut response = "* SEARCH".to_owned();
+        for uid in present
+            .into_iter()
+            .filter(|uid| !moved.contains(uid) && requested.contains(uid))
+        {
+            use std::fmt::Write as _;
+            write!(&mut response, " {uid}").unwrap();
+        }
+        format!("{response}\r\n")
+    } else if let Some((_, set)) = line.split_once(" UID EXPUNGE ") {
+        moved.lock().unwrap().extend(uid_set(set));
+        String::new()
+    } else if let Some((_, args)) = line.split_once(" UID COPY ") {
+        let (set, _) = args.split_once(' ').unwrap();
+        return format!("{tag} OK [COPYUID 2 {set} {set}] copied\r\n");
+    } else if let Some((_, args)) = line.split_once(" UID MOVE ") {
+        let (set, folder) = args.split_once(' ').unwrap();
+        assert_eq!(
+            folder,
+            match mode {
+                NO_TRASH => "\"Archive\"",
+                FALLBACK_TRASH => "\"Trash\"",
+                _ => "\"Papierkorb\"",
+            }
+        );
+        let mut moved = moved.lock().unwrap();
+        for uid in uid_set(set) {
+            assert!(moved.insert(uid), "moved {uid} twice");
+        }
+        drop(moved);
+        return format!("{tag} OK [COPYUID 2 {set} {set}] moved\r\n");
+    } else {
+        String::new()
+    };
+    format!("{info}{tag} OK done\r\n")
+}
+
+fn uid_set(set: &str) -> impl Iterator<Item = u32> + '_ {
+    set.split(',').flat_map(|part| {
+        let (start, end) = part.split_once(':').unwrap_or((part, part));
+        start.parse::<u32>().unwrap()..=end.parse::<u32>().unwrap()
+    })
+}
+
 /// What the INBOX of [`scripted_mail`], with this `UIDNEXT`, answers `line`.
 fn inbox_reply(tag: &str, line: &str, next: u32) -> String {
     let done = format!("{tag} OK done\r\n");
@@ -209,11 +318,7 @@ fn inbox_reply(tag: &str, line: &str, next: u32) -> String {
             .split_once("BODY.PEEK[")
             .and_then(|(_, section)| section.split_once(']'))
             .map_or("HEADER", |(section, _)| section);
-        let uids = set.split(',').flat_map(|part| {
-            let (first, last) = part.split_once(':').unwrap_or((part, part));
-            first.parse::<u32>().unwrap()..=last.parse::<u32>().unwrap()
-        });
-        let fetched = uids.map(|uid| {
+        let fetched = uid_set(set).map(|uid| {
             let header = format!(
                 "From: sender@example.com\r\nSubject: message {uid}\r\n\
                  To: to{uid}@example.net\r\nCc: cc{uid}@example.net\r\nMessage-ID: <{uid}@example.com>\r\n\r\n"

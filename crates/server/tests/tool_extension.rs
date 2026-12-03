@@ -30,7 +30,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use http_body_util::BodyExt;
 use postkeep::app::{self, AppConfig, Extensions};
-use postkeep::mailbox::id::imap_id;
+use postkeep::mailbox::{Criteria, Cutoff, id::imap_id, selection::SearchSelection};
 use postkeep::tools::{
     ExtensionCall, GET_MAILBOX_CAPABILITIES, SkillDocument, ToolExtension, ToolFuture,
     WebhookProblem, WebhookProblemKind,
@@ -41,7 +41,7 @@ use postkeep_auth::{
     Refusal, Resolution, ResolveFuture, Sending, ToolCall, ToolErrorCode, UnreadableRules,
     UsageHook, VerifyFuture,
 };
-use postkeep_mail::{ImapServer, ImapServers};
+use postkeep_mail::{ImapServer, ImapServers, MailConfig};
 use postkeep_store::{
     AccountId, MasterKey, NewFilterRule, OutboxLimitChange, Provider, Store, WebhookSettings,
 };
@@ -54,7 +54,7 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 
-use imap::{ACCEPT, scripted_mail};
+use imap::{ACCEPT, Mutations, scripted_mail};
 
 #[path = "common/tool_list.rs"]
 mod tool_list;
@@ -336,6 +336,7 @@ struct Usage {
     over_limit: AtomicBool,
     holds: AtomicBool,
     held_files: Mutex<Option<Value>>,
+    change_questions: Mutex<Vec<Value>>,
 }
 
 impl Usage {
@@ -362,6 +363,12 @@ impl UsageHook for Usage {
     }
 
     fn holds<'a>(&'a self, call: ToolCall<'a>) -> HoldFuture<'a> {
+        if matches!(call.name, "delete_message" | "move_message") {
+            self.change_questions
+                .lock()
+                .unwrap()
+                .push(json!(call.arguments.unwrap()));
+        }
         let holds = self.holds.load(Ordering::SeqCst);
         if holds {
             *self.held_files.lock().unwrap() = call
@@ -427,9 +434,11 @@ struct Harness {
     tools: Arc<AccountTools>,
     usage: Arc<Usage>,
     imap_mode: Arc<AtomicU8>,
+    imap_mutations: Mutations,
     store: Store,
     a: AccountId,
     b: AccountId,
+    d: AccountId,
     /// The stand-in bucket the routers put uploads in, and its server.
     uploads: bucket::StandIn,
     _bucket: wiremock::MockServer,
@@ -437,10 +446,10 @@ struct Harness {
 }
 
 async fn harness() -> Harness {
-    harness_with_smtp(None).await
+    harness_with(|_| {}).await
 }
 
-async fn harness_with_smtp(smtp: Option<u16>) -> Harness {
+async fn harness_with(configure: impl FnOnce(&mut MailConfig)) -> Harness {
     let dir = tempfile::tempdir().unwrap();
     let url = format!("sqlite://{}", dir.path().join("server.db").display());
     let key = MasterKey::parse(&MasterKey::generate_encoded().unwrap()).unwrap();
@@ -465,10 +474,15 @@ async fn harness_with_smtp(smtp: Option<u16>) -> Harness {
         .unwrap()
         .id;
     let imap_mode = Arc::new(AtomicU8::new(ACCEPT));
-    let mut mail = scripted_mail(imap_mode.clone(), Arc::default(), None).await;
-    if let Some(port) = smtp {
-        mail.smtp.port = port;
-    }
+    let imap_mutations = Mutations::default();
+    let mut mail = scripted_mail(
+        imap_mode.clone(),
+        Arc::default(),
+        None,
+        Some(imap_mutations.clone()),
+    )
+    .await;
+    configure(&mut mail);
     let bucket_server = wiremock::MockServer::start().await;
     let (uploads, bucket) = bucket::stand_in(&bucket_server).await;
     let bucket: Arc<dyn postkeep::bucket::Bucket> = Arc::new(bucket);
@@ -480,6 +494,7 @@ async fn harness_with_smtp(smtp: Option<u16>) -> Harness {
         over_limit: AtomicBool::new(false),
         holds: AtomicBool::new(false),
         held_files: Mutex::default(),
+        change_questions: Mutex::default(),
     });
     let build = |extension: Option<Arc<AccountTools>>, usage: Option<Arc<Usage>>| {
         let mut auth = AuthConfig::new(&format!("https://{HOST}"), app::MCP_PATH).unwrap();
@@ -524,9 +539,11 @@ async fn harness_with_smtp(smtp: Option<u16>) -> Harness {
         tools,
         usage,
         imap_mode,
+        imap_mutations,
         store,
         a,
         b,
+        d,
         uploads,
         _bucket: bucket_server,
         _dir: dir,
@@ -1146,7 +1163,7 @@ async fn receive_smtp(listener: TcpListener) -> String {
 #[tokio::test]
 async fn a_held_send_pins_the_bytes_of_its_uploads() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let h = harness_with_smtp(Some(listener.local_addr().unwrap().port())).await;
+    let h = harness_with(|mail| mail.smtp.port = listener.local_addr().unwrap().port()).await;
     let smtp = tokio::spawn(receive_smtp(listener));
     h.usage.holds.store(true, Ordering::SeqCst);
     let key = "search-key";
@@ -1219,7 +1236,7 @@ async fn a_held_send_pins_the_bytes_of_its_uploads() {
 #[tokio::test]
 async fn a_held_send_checks_its_handle_before_asking_to_send() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let h = harness_with_smtp(Some(listener.local_addr().unwrap().port())).await;
+    let h = harness_with(|mail| mail.smtp.port = listener.local_addr().unwrap().port()).await;
     let smtp = tokio::spawn(receive_smtp(listener));
     h.usage.holds.store(true, Ordering::SeqCst);
     let key = "workspace-key";
@@ -1505,6 +1522,405 @@ async fn ended(usage: &Usage) -> Vec<String> {
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(usage.ends(), Vec::<String>::new(), "after {ends:?}");
     ends
+}
+
+fn inbox_selection(uid: u32) -> SearchSelection {
+    SearchSelection {
+        folder: "INBOX".to_owned(),
+        criteria: Criteria {
+            until: Some(Cutoff::Imap {
+                uid,
+                uid_validity: 1,
+            }),
+            ..Criteria::default()
+        },
+    }
+}
+
+async fn delete_error(h: &Harness, key: &str, args: Value, code: &str) -> String {
+    let result = tool_result(&h.limited, key, "delete_message", args).await;
+    assert_eq!(mcp_request::error_meta(&result)["code"], code, "{result}");
+    result["content"][0]["text"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn bulk_delete_holds_once_and_checks_its_handle_before_changing_mail() {
+    let h = harness().await;
+    h.imap_mode.store(imap::TRASH, Ordering::SeqCst);
+    h.usage.holds.store(true, Ordering::SeqCst);
+    let ids = [1, 2].map(|uid| imap_id("INBOX", uid, Some(1)));
+    let key = "search-key";
+    let delete = |args| call(&h.limited, key, "delete_message", args);
+    let held = delete(json!({"ids": ids})).await.unwrap();
+    assert_eq!(held["result"], "held for the user's yes; nothing deleted");
+    assert_eq!(held["counts"]["changed"], 0);
+    chrono::DateTime::parse_from_rfc3339(held["expires_at"].as_str().unwrap()).unwrap();
+    assert_eq!(ended(&h.usage).await, ["delete_message Done held"]);
+    assert_eq!(
+        h.usage.change_questions.lock().unwrap().as_slice(),
+        &[json!({
+            "id": null, "ids": ids, "folder": null, "uid": null, "selection": null,
+            "dry_run": false, "list_all": false, "permanent": false
+        })]
+    );
+    let mut confirm = json!({"ids": ids, "hold_id": held["hold_id"]});
+    delete_error(
+        &h,
+        key,
+        json!({"ids": [ids[1]], "hold_id": held["hold_id"]}),
+        "hold_mismatch",
+    )
+    .await;
+    delete_error(
+        &h,
+        key,
+        json!({"id": ids[0], "hold_id": held["hold_id"]}),
+        "hold_mismatch",
+    )
+    .await;
+    assert_eq!(
+        h.usage.ends(),
+        ["delete_message Failed", "delete_message Failed"]
+    );
+    let changed = delete(confirm.clone()).await.unwrap();
+    assert_eq!(changed["counts"]["changed"], 2);
+    assert!(changed.get("hold_id").is_none());
+    assert_eq!(ended(&h.usage).await, ["delete_message Done changed 2"]);
+    delete_error(&h, key, confirm.clone(), "hold_expired").await;
+    assert_eq!(h.usage.change_questions.lock().unwrap().len(), 1);
+
+    let held = call(
+        &h.limited,
+        "workspace-key",
+        "delete_message",
+        json!({"ids": ids}),
+    )
+    .await
+    .unwrap();
+    confirm["hold_id"] = held["hold_id"].clone();
+    let mut wrong = confirm.clone();
+    wrong["mailbox"] = json!("b@example.com");
+    delete_error(&h, "workspace-key", wrong, "hold_expired").await;
+    let failed = call(
+        &h.limited,
+        "workspace-key",
+        "delete_message",
+        confirm.clone(),
+    )
+    .await
+    .unwrap_err();
+    assert!(failed.contains("This hold is used up"), "{failed}");
+    delete_error(&h, "workspace-key", confirm, "hold_expired").await;
+}
+
+#[tokio::test]
+async fn permanent_deletes_hold_only_after_checks_and_single_trash_and_preview_bypass() {
+    let h = harness().await;
+    h.imap_mode.store(imap::TRASH, Ordering::SeqCst);
+    h.usage.holds.store(true, Ordering::SeqCst);
+    let key = "search-key";
+    let delete = |args| call(&h.limited, key, "delete_message", args);
+    let id = imap_id("INBOX", 1, Some(1));
+    delete_error(
+        &h,
+        key,
+        json!({"folder": "INBOX", "uid": 1, "permanent": true}),
+        "stale_id",
+    )
+    .await;
+    let preview = delete(json!({"ids": [id], "dry_run": true})).await.unwrap();
+    assert!(preview.get("hold_id").is_none());
+    let one = delete(json!({"id": id})).await.unwrap();
+    assert_eq!(one["counts"]["changed"], 1);
+    assert!(one.get("hold_id").is_none());
+    assert!(h.usage.change_questions.lock().unwrap().is_empty());
+    let id = imap_id("INBOX", 2, Some(1));
+    let held = delete(json!({"id": id, "permanent": true})).await.unwrap();
+    assert!(held["hold_id"].is_string());
+    assert!(held["next"].as_str().unwrap().contains("can't be undone"));
+    let changed = delete(json!({"id": id, "permanent": true, "hold_id": held["hold_id"]}))
+        .await
+        .unwrap();
+    assert_eq!(changed["counts"]["changed"], 1);
+    assert_eq!(h.usage.change_questions.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn confirmed_imap_deletes_only_use_uid_scoped_mutations() {
+    let cases: &[(bool, u8, &[&str])] = &[
+        (false, imap::TRASH_LEGACY, &[]),
+        (true, imap::TRASH_MOVE, &[]),
+        (false, imap::TRASH_MOVE, &[r#"UID MOVE 1 "Papierkorb""#]),
+        (
+            false,
+            imap::TRASH_UIDPLUS,
+            &[
+                r#"UID COPY 1 "Papierkorb""#,
+                r"UID STORE 1 +FLAGS.SILENT (\Deleted)",
+                "UID EXPUNGE 1",
+            ],
+        ),
+        (
+            true,
+            imap::TRASH_UIDPLUS,
+            &[r"UID STORE 1 +FLAGS.SILENT (\Deleted)", "UID EXPUNGE 1"],
+        ),
+    ];
+    for &(permanent, mode, commands) in cases {
+        let h = harness().await;
+        h.imap_mode.store(mode, Ordering::SeqCst);
+        h.usage.holds.store(true, Ordering::SeqCst);
+        let key = "search-key";
+        let id = imap_id("INBOX", 1, Some(1));
+        let mut args = if permanent {
+            json!({"id": id, "permanent": true})
+        } else {
+            json!({"ids": [id]})
+        };
+        let held = call(&h.limited, key, "delete_message", args.clone())
+            .await
+            .unwrap();
+        assert!(h.imap_mutations.lock().unwrap().is_empty());
+        args["hold_id"] = held["hold_id"].clone();
+        if commands.is_empty() {
+            let error = delete_error(&h, key, args.clone(), "unsupported").await;
+            assert!(
+                error.contains(if permanent {
+                    "UIDPLUS (UID EXPUNGE)"
+                } else {
+                    "MOVE (UID MOVE) or UIDPLUS"
+                }),
+                "{error}"
+            );
+            assert!(error.contains("This hold is used up"), "{error}");
+            delete_error(&h, key, args, "hold_expired").await;
+        } else {
+            let changed = call(&h.limited, key, "delete_message", args).await.unwrap();
+            assert_eq!(changed["counts"]["changed"], 1);
+        }
+        assert_eq!(
+            h.imap_mutations.lock().unwrap().as_slice(),
+            commands,
+            "permanent={permanent}, mode={mode}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_disabled_imap_permanent_delete_does_not_ask_for_a_hold() {
+    let h = harness_with(|mail| mail.permanent_delete = false).await;
+    h.usage.holds.store(true, Ordering::SeqCst);
+    for args in [
+        json!({"id": imap_id("INBOX", 1, Some(1)), "permanent": true}),
+        json!({"folder": "INBOX", "uid": 1, "permanent": true}),
+    ] {
+        let error = delete_error(&h, "search-key", args, "invalid_input").await;
+        assert!(
+            error.contains("would only remove this folder's label"),
+            "{error}"
+        );
+    }
+    assert!(h.usage.change_questions.lock().unwrap().is_empty());
+    assert_eq!(
+        h.usage.ends(),
+        ["delete_message Failed", "delete_message Failed"]
+    );
+}
+
+#[tokio::test]
+async fn only_held_bulk_deletes_require_versioned_imap_ids() {
+    let h = harness().await;
+    h.imap_mode.store(imap::NO_UIDVALIDITY, Ordering::SeqCst);
+    h.usage.holds.store(true, Ordering::SeqCst);
+    let key = "search-key";
+    let ids = [imap_id("INBOX", 1, None)];
+    let error = delete_error(&h, key, json!({"ids": ids}), "stale_id").await;
+    assert!(error.contains("held bulk deletion is unavailable for this folder"));
+    let held = call(
+        &h.limited,
+        key,
+        "delete_message",
+        json!({"ids": [imap_id("INBOX", 1, Some(1))]}),
+    )
+    .await
+    .unwrap();
+    assert!(held["hold_id"].is_string());
+    delete_error(
+        &h,
+        key,
+        json!({"ids": ids, "hold_id": held["hold_id"]}),
+        "hold_mismatch",
+    )
+    .await;
+    delete_error(
+        &h,
+        key,
+        json!({"ids": ids, "hold_id": "unused", "dry_run": true}),
+        "hold_expired",
+    )
+    .await;
+    assert_eq!(
+        h.usage.ends(),
+        [
+            "delete_message Failed",
+            "delete_message Done held",
+            "delete_message Failed",
+            "delete_message Failed"
+        ]
+    );
+    h.usage.holds.store(false, Ordering::SeqCst);
+    let ordinary = call(&h.limited, key, "delete_message", json!({"ids": ids}))
+        .await
+        .unwrap();
+    assert_eq!(ordinary["counts"]["changed"], 1);
+}
+
+#[tokio::test]
+async fn a_held_selection_pins_exactly_one_page() {
+    let h = harness().await;
+    h.imap_mode.store(imap::TRASH, Ordering::SeqCst);
+    h.usage.holds.store(true, Ordering::SeqCst);
+    let key = "search-key";
+    let delete = |args| call(&h.limited, key, "delete_message", args);
+    let account = &h.d;
+    let mut search = inbox_selection(1_003);
+    let selection = search.encode(account).unwrap();
+    let held = delete(json!({"selection": selection, "list_all": true}))
+        .await
+        .unwrap();
+    assert_eq!(
+        held["result"],
+        "held for the user's yes: 2 messages match in this call; nothing deleted"
+    );
+    let args = h.usage.change_questions.lock().unwrap()[0].clone();
+    assert_eq!(args["selection"], selection);
+    assert!(args.get("selected_ids").is_none());
+    assert!(args["ids"].is_null());
+    let confirm = json!({"selection": selection, "hold_id": held["hold_id"], "list_all": true});
+    search.criteria.until = Some(Cutoff::Imap {
+        uid: 1_002,
+        uid_validity: 1,
+    });
+    delete_error(&h, key, json!({"selection": search.encode(account).unwrap(), "hold_id": held["hold_id"], "list_all": true}), "hold_mismatch").await;
+    for mode in [imap::TRASH_ADDED, imap::TRASH_SWAPPED, imap::TRASH_EMPTY] {
+        h.imap_mode.store(mode, Ordering::SeqCst);
+        delete_error(&h, key, confirm.clone(), "hold_mismatch").await;
+    }
+    h.imap_mode.store(imap::TRASH, Ordering::SeqCst);
+    let changed = delete(confirm.clone()).await.unwrap();
+    let new_ids = [1, 2].map(|uid| {
+        (
+            imap_id("INBOX", uid, Some(1)),
+            imap_id("Papierkorb", uid, Some(2)),
+        )
+    });
+    assert_eq!(
+        changed["new_ids"],
+        json!(std::collections::BTreeMap::from(new_ids))
+    );
+    delete_error(&h, key, confirm, "hold_expired").await;
+    let empty = delete(json!({"selection": selection})).await.unwrap();
+    assert!(empty.get("hold_id").is_none());
+    assert_eq!(h.usage.change_questions.lock().unwrap().len(), 1);
+
+    // The first page's used handle cannot authorize the remaining matches.
+    h.imap_mode.store(imap::TRASH_MORE, Ordering::SeqCst);
+    search.criteria.until = Some(Cutoff::Imap {
+        uid: 1_003,
+        uid_validity: 1,
+    });
+    let selection = search.encode(account).unwrap();
+    let held = delete(json!({"selection": selection})).await.unwrap();
+    assert!(
+        held["next"]
+            .as_str()
+            .unwrap()
+            .contains("more match after them")
+    );
+    let changed = delete(json!({"selection": selection, "hold_id": held["hold_id"]}))
+        .await
+        .unwrap();
+    assert_eq!(changed["counts"]["changed"], postkeep::tools::MOST_IDS);
+    let next = delete(json!({"selection": selection})).await.unwrap();
+    assert_ne!(next["hold_id"], held["hold_id"]);
+    assert!(next["hold_id"].is_string());
+}
+
+#[tokio::test]
+async fn only_bulk_moves_to_trash_are_refused_when_the_hook_holds() {
+    let h = harness().await;
+    h.imap_mode.store(imap::TRASH, Ordering::SeqCst);
+    h.usage.holds.store(true, Ordering::SeqCst);
+    let run = |args| call(&h.limited, "search-key", "move_message", args);
+    let ids = [1, 2].map(|uid| imap_id("INBOX", uid, Some(1)));
+    for dry_run in [true, false] {
+        let refused = run(json!({"ids": ids, "destination": "Papierkorb", "dry_run": dry_run}))
+            .await
+            .unwrap_err();
+        assert!(
+            refused.contains("use delete_message with the same ids or selection"),
+            "{refused}"
+        );
+    }
+    assert_eq!(h.usage.change_questions.lock().unwrap().len(), 2);
+    let selection = inbox_selection(2).encode(&h.d).unwrap();
+    let refused = run(json!({"selection": selection, "destination": "Papierkorb"}))
+        .await
+        .unwrap_err();
+    assert!(refused.contains("use delete_message with the same ids or selection"));
+    let one = run(json!({"id": ids[0], "destination": "Papierkorb"}))
+        .await
+        .unwrap();
+    assert_eq!(one["counts"]["changed"], 1);
+    assert_eq!(h.usage.change_questions.lock().unwrap().len(), 3);
+    h.usage.holds.store(false, Ordering::SeqCst);
+    let bulk = run(json!({"ids": [ids[1]], "destination": "Papierkorb"}))
+        .await
+        .unwrap();
+    assert_eq!(bulk["counts"]["changed"], 1);
+    h.imap_mode.store(imap::NO_TRASH, Ordering::SeqCst);
+    h.usage.holds.store(true, Ordering::SeqCst);
+    let archive = run(json!({"ids": [imap_id("INBOX", 3, Some(1))], "destination": "Archive"}))
+        .await
+        .unwrap();
+    assert_eq!(archive["counts"]["changed"], 1);
+
+    h.imap_mode.store(imap::FALLBACK_TRASH, Ordering::SeqCst);
+    let id = imap_id("INBOX", 4, Some(1));
+    let refused = run(json!({"ids": [id], "destination": "Trash"}))
+        .await
+        .unwrap_err();
+    assert!(refused.contains("use delete_message with the same ids or selection"));
+    let deleted = call(
+        &h.limited,
+        "search-key",
+        "delete_message",
+        json!({"id": id}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(deleted["new_ids"][&id], imap_id("Trash", 4, Some(2)));
+}
+
+#[tokio::test]
+async fn bulk_moves_refuse_advertised_trash_even_with_a_configured_trash() {
+    let h = harness_with(|mail| mail.trash_folder = Some("Custom Trash".to_owned())).await;
+    h.imap_mode.store(imap::TRASH, Ordering::SeqCst);
+    h.usage.holds.store(true, Ordering::SeqCst);
+    for destination in ["Papierkorb", "Custom Trash"] {
+        let refused = call(
+            &h.limited,
+            "search-key",
+            "move_message",
+            json!({"ids": [imap_id("INBOX", 1, Some(1))], "destination": destination}),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            refused.contains("use delete_message with the same ids or selection"),
+            "{destination}: {refused}"
+        );
+    }
 }
 
 #[tokio::test]

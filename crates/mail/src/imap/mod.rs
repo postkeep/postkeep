@@ -13,7 +13,9 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
 pub use folders::{Folder, SpecialUse, same_folder};
-pub use messages::{Changed, Check, DeleteMode, InFlight, Progress, already_in_trash};
+pub use messages::{
+    Changed, Check, DeleteMode, InFlight, Progress, already_in_trash, check_permanent_delete,
+};
 pub use search::UID_SET_MAX;
 pub use watch::{FolderState, IdleEvent, MessageBatch, NewMessage};
 
@@ -593,6 +595,27 @@ impl ImapSession {
     #[must_use]
     pub fn is_gmail(&self) -> bool {
         self.capabilities.has_str("X-GM-EXT-1")
+    }
+
+    /// Requires support for deleting only the named UIDs on this session.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Unsupported`] if the deletion would need plain `EXPUNGE`.
+    pub fn require_uid_scoped_delete(&self, mode: DeleteMode) -> Result<()> {
+        if messages::supports_uid_expunge(&self.capabilities)
+            || mode == DeleteMode::Trash && messages::supports_uid_move(&self.capabilities)
+        {
+            return Ok(());
+        }
+        Err(Error::Unsupported(match mode {
+            DeleteMode::Trash => {
+                "MOVE (UID MOVE) or UIDPLUS (UID EXPUNGE), required to trash only the confirmed messages"
+            }
+            DeleteMode::Permanent => {
+                "UIDPLUS (UID EXPUNGE), required to permanently delete only the confirmed message"
+            }
+        }))
     }
 
     /// Opens `folder` read-only and returns its UID state. Use it before

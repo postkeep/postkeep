@@ -147,12 +147,12 @@ impl Note {
         self.0.send_refused.get().is_some()
     }
 
-    /// Notes that the call held a message without sending it.
+    /// Notes that the call was held without acting.
     pub fn held(&self) {
         let _ = self.0.held.set(());
     }
 
-    /// Whether the call held a message without sending it.
+    /// Whether the call was held without acting.
     pub fn was_held(&self) -> bool {
         self.0.held.get().is_some()
     }

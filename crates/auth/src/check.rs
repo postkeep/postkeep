@@ -84,6 +84,15 @@ impl std::fmt::Debug for ToolCall<'_> {
     }
 }
 
+/// Returns a call's non-blank hold handle, without changing its spelling.
+#[must_use]
+pub fn hold_id(arguments: &Map<String, Value>) -> Option<&str> {
+    arguments
+        .get("hold_id")?
+        .as_str()
+        .filter(|id| !id.trim().is_empty())
+}
+
 /// Machine-readable classification of an MCP tool error.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
@@ -105,7 +114,7 @@ pub enum ToolErrorCode {
     MailboxPaused,
     /// A message or attachment exceeds an allowed size.
     PayloadTooLarge,
-    /// The confirmed arguments differ from those of the held send.
+    /// The confirmed arguments or listed messages differ from those of the held call.
     HoldMismatch,
     /// The hold is missing, expired, or already used.
     HoldExpired,
@@ -211,6 +220,25 @@ impl std::error::Error for Refusal {}
 mod tests {
     use super::{Refusal, ToolErrorCode};
     use ToolErrorCode::*;
+
+    #[test]
+    fn a_handle_is_present_only_if_not_blank() {
+        let caller = crate::Authenticated::for_account(
+            postkeep_store::AccountId("test-account".to_owned()),
+            "test-app".to_owned(),
+            "mail".to_owned(),
+        );
+        for (args, handle) in [
+            (serde_json::json!({}), None),
+            (serde_json::json!({"hold_id": null}), None),
+            (serde_json::json!({"hold_id": " \t"}), None),
+            (serde_json::json!({"hold_id": " handle "}), Some(" handle ")),
+        ] {
+            let call =
+                super::ToolCall::new("send_message", &caller).with_arguments(args.as_object());
+            assert_eq!(call.arguments.and_then(super::hold_id), handle);
+        }
+    }
 
     #[test]
     fn tool_error_codes_serialize_with_fixed_retry_invariants() {

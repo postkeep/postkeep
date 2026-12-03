@@ -448,7 +448,9 @@ struct MessageState {
 
 fn already(state: &MessageState, change: &Change, destination: Option<&str>) -> Option<bool> {
     match change {
-        Change::Move(_) | Change::Trash => Some(state.parent_folder_id.as_deref()? == destination?),
+        Change::Move { .. } | Change::Trash => {
+            Some(state.parent_folder_id.as_deref()? == destination?)
+        }
         Change::Flags { read, flagged } => {
             let has_read = match read {
                 Some(read) => state.is_read? == *read,
@@ -622,7 +624,11 @@ impl GraphMailbox {
         }
     }
 
-    fn message_id(selector: &Selector) -> MailboxResult<&str> {
+    async fn same_folder(&self, left: &FolderRef, right: &FolderRef) -> MailboxResult<bool> {
+        Ok(left == right || self.folder_id(&left.0).await? == self.folder_id(&right.0).await?)
+    }
+
+    pub(super) fn message_id(selector: &Selector) -> MailboxResult<&str> {
         provider_message_id(selector, GRAPH_PREFIX)
     }
 
@@ -717,8 +723,7 @@ impl GraphMailbox {
         let source = mailbox.resolve(folder).await?;
         let destination = mailbox.destination(change).await?;
         if let Some(destination) = &destination
-            && (*destination == source
-                || mailbox.folder_id(&source.0).await? == mailbox.folder_id(&destination.0).await?)
+            && mailbox.same_folder(&source, destination).await?
         {
             return Ok(Selected::own_folder(folder, change, true));
         }
@@ -997,7 +1002,24 @@ impl GraphMailbox {
 
     async fn destination(&self, change: &Change) -> MailboxResult<Option<FolderRef>> {
         match change {
-            Change::Move(name) => self.resolve(name).await.map(Some),
+            Change::Move { name, refuse_trash } => {
+                let folder = self.resolve(name).await?;
+                if *refuse_trash
+                    && match well_known(&folder.0) {
+                        Some(name) => name == "deleteditems",
+                        None => {
+                            self.same_folder(&folder, &FolderRef("deleteditems".to_owned()))
+                                .await?
+                        }
+                    }
+                {
+                    return Err(MailboxError::coded(
+                        ToolErrorCode::InvalidInput,
+                        super::BULK_TRASH_REFUSAL,
+                    ));
+                }
+                Ok(Some(folder))
+            }
             Change::Trash => Ok(Some(FolderRef("deleteditems".to_owned()))),
             Change::Flags { .. } => Ok(None),
         }
@@ -1021,7 +1043,7 @@ impl GraphMailbox {
                 }
                 ("PATCH", None, serde_json::Value::Object(body))
             }
-            Change::Move(_) | Change::Trash => (
+            Change::Move { .. } | Change::Trash => (
                 "POST",
                 Some("move"),
                 json!({ "destinationId": destination }),
@@ -2753,7 +2775,10 @@ mod tests {
                     .expect(1)
                     .mount(&server)
                     .await;
-                Change::Move("Parent/Target".to_owned())
+                Change::Move {
+                    name: "Parent/Target".to_owned(),
+                    refuse_trash: false,
+                }
             }
             "late_401" | "late_refresh" => {
                 let response = if case == "late_401" {
@@ -2789,16 +2814,16 @@ mod tests {
             folder: None,
             uid: None,
         }];
-        let outcomes = mailbox
-            .apply(
+        let apply = |seconds| {
+            mailbox.apply(
                 &ids,
                 IdsFrom::Selection,
                 &change,
                 Mode::Act,
-                Instant::now() + Duration::from_secs(1),
+                Instant::now() + Duration::from_secs(seconds),
             )
-            .await
-            .unwrap();
+        };
+        let outcomes = apply(1).await.unwrap();
         assert_eq!(outcomes[0].status, Status::NotReached, "{case}");
         assert_eq!(
             server.received_requests().await.unwrap().len(),
@@ -2820,16 +2845,7 @@ mod tests {
                 .expect(1)
                 .mount(&server)
                 .await;
-            let next = mailbox
-                .apply(
-                    &ids,
-                    IdsFrom::Selection,
-                    &change,
-                    Mode::Act,
-                    Instant::now() + Duration::from_secs(5),
-                )
-                .await
-                .unwrap();
+            let next = apply(5).await.unwrap();
             assert_eq!(next[0].status, Status::Ok);
         }
     }
@@ -3000,7 +3016,10 @@ mod tests {
             .apply(
                 &ids,
                 IdsFrom::Selection,
-                &Change::Move("Archive".to_owned()),
+                &Change::Move {
+                    name: "Archive".to_owned(),
+                    refuse_trash: false,
+                },
                 Mode::Act,
                 Instant::now() + Duration::from_secs(1),
             )
@@ -3636,7 +3655,10 @@ mod tests {
             .selected(
                 "inbox",
                 &criteria,
-                &Change::Move("Archive".to_owned()),
+                &Change::Move {
+                    name: "Archive".to_owned(),
+                    refuse_trash: false,
+                },
                 10,
                 Instant::now() + Duration::from_secs(30),
             )

@@ -395,7 +395,7 @@ fn initialize() -> Value {
 #[tokio::test]
 async fn mcp_endpoint_records_a_rejected_password_until_a_login_works() {
     let login = Arc::new(AtomicU8::new(BUSY));
-    let mail = scripted_mail(Arc::clone(&login), Arc::default(), None).await;
+    let mail = scripted_mail(Arc::clone(&login), Arc::default(), None, None).await;
     let harness = harness(mail, AcceptAll).await;
     let token = harness
         .sign_in("me@icloud.com", "abcd-efgh-ijkl-mnop")
@@ -453,7 +453,7 @@ async fn a_tool_login_that_clears_the_record_starts_a_stopped_watcher_again() {
         Arc::new(AtomicU8::new(REJECT)),
         Arc::<AtomicUsize>::default(),
     );
-    let mail = scripted_mail(Arc::clone(&login), Arc::clone(&accepted), None).await;
+    let mail = scripted_mail(Arc::clone(&login), Arc::clone(&accepted), None, None).await;
     let harness = webhook_harness_for(mail, |watch, pool| {
         // Three rejections within milliseconds; a session that fails waits an hour.
         watch.auth_backoff = Duration::from_millis(10);
@@ -1024,6 +1024,7 @@ async fn imap_deadline_is_checked_after_pooled_session_validation() {
         login.clone(),
         accepted.clone(),
         Some(Arc::new(AtomicU32::new(1002))),
+        None,
     )
     .await;
     let client = MailClient::new(
@@ -1086,7 +1087,10 @@ async fn imap_deadline_is_checked_after_pooled_session_validation() {
     let refused = mailbox
         .selected(
             &selection,
-            &Change::Move("Archive".to_owned()),
+            &Change::Move {
+                name: "Archive".to_owned(),
+                refuse_trash: false,
+            },
             most,
             Instant::now() + Duration::from_secs(5),
         )
@@ -1134,6 +1138,7 @@ async fn widening_imap(mode: u8) -> (Mailbox, Arc<AtomicUsize>) {
         Arc::new(AtomicU8::new(mode)),
         Arc::clone(&logins),
         Some(Arc::new(AtomicU32::new(1002))),
+        None,
     )
     .await;
     let password = SecretString::from("password".to_owned());
@@ -1155,7 +1160,10 @@ async fn selected_uids(mailbox: &Mailbox, criteria: Criteria) -> Vec<u32> {
                 folder: "All".to_owned(),
                 criteria,
             },
-            &Change::Move("Archive".to_owned()),
+            &Change::Move {
+                name: "Archive".to_owned(),
+                refuse_trash: false,
+            },
             postkeep::tools::MOST_IDS,
             Instant::now() + Duration::from_secs(5),
         )
@@ -1317,7 +1325,7 @@ async fn imap_moves_check_the_source_and_gmail_user_labels() {
             )][..],
         ),
     ] {
-        let mail = scripted_mail(Arc::new(AtomicU8::new(mode)), Arc::default(), None).await;
+        let mail = scripted_mail(Arc::new(AtomicU8::new(mode)), Arc::default(), None, None).await;
         let harness = harness(mail, AcceptAll).await;
         let token = harness.sign_in("otters@example.net", "password").await;
         if mode == imap::ALL_FOLDER {
@@ -1383,9 +1391,14 @@ async fn imap_bulk_stops_after_one_failed_reconnect_but_continues_after_set_erro
         let login = Arc::new(AtomicU8::new(ACCEPT));
         let accepted = Arc::new(AtomicUsize::new(0));
         let attempts = Arc::new(AtomicUsize::new(0));
-        let config =
-            imap::scripted_mail_counted(login.clone(), accepted.clone(), None, attempts.clone())
-                .await;
+        let config = imap::scripted_mail_counted(
+            login.clone(),
+            accepted.clone(),
+            None,
+            attempts.clone(),
+            None,
+        )
+        .await;
         let client = MailClient::new(
             config,
             Credentials::new(
@@ -1472,7 +1485,13 @@ async fn imap_bulk_stops_after_one_failed_reconnect_but_continues_after_set_erro
 
 #[tokio::test]
 async fn imap_action_errors_classify_invalid_missing_and_stale_ids() {
-    let mut mail = scripted_mail(Arc::new(AtomicU8::new(imap::GMAIL)), Arc::default(), None).await;
+    let mut mail = scripted_mail(
+        Arc::new(AtomicU8::new(imap::GMAIL)),
+        Arc::default(),
+        None,
+        None,
+    )
+    .await;
     mail.trash_folder = Some("Archive".to_owned());
     let harness = harness(mail, AcceptAll).await;
     let token = harness
@@ -1517,7 +1536,7 @@ async fn imap_action_errors_classify_invalid_missing_and_stale_ids() {
 #[tokio::test]
 async fn imap_refuses_to_forward_more_bytes_than_it_reserved() {
     let login = Arc::new(AtomicU8::new(imap::UNDER_REPORTED_SIZE));
-    let mail = scripted_mail(login, Arc::default(), None).await;
+    let mail = scripted_mail(login, Arc::default(), None, None).await;
     let harness = harness(mail, AcceptAll).await;
     let token = harness
         .sign_in("me@icloud.com", "abcd-efgh-ijkl-mnop")
@@ -3975,7 +3994,7 @@ async fn filter_rules_that_do_not_compile_show_in_the_status() {
 async fn a_filter_change_starts_a_watcher_stopped_by_its_rules_again() {
     let (accepted, inbox) = (Arc::<AtomicUsize>::default(), Arc::new(AtomicU32::new(3)));
     let login = Arc::new(AtomicU8::new(ACCEPT));
-    let mail = scripted_mail(login, Arc::clone(&accepted), Some(Arc::clone(&inbox))).await;
+    let mail = scripted_mail(login, Arc::clone(&accepted), Some(Arc::clone(&inbox)), None).await;
     let harness = webhook_harness_for(mail, |watch, _| {
         (watch.poll_interval, watch.debounce) =
             (Duration::from_millis(20), Duration::from_millis(20));

@@ -139,11 +139,11 @@ pub struct CallEnd {
     /// For a search that answered, how many messages matched: its `total`,
     /// which can be the provider's estimate. `None` for other calls.
     pub found: Option<usize>,
-    /// The call held a message without sending it.
+    /// The call waited for confirmation without acting.
     pub held: bool,
     /// A dry run or the answer's change count for `move_message`,
     /// `update_flags` or `delete_message`. `None` for other tools, failed
-    /// calls, or real runs with a failed or unverified write.
+    /// calls, held calls, or real runs with a failed or unverified write.
     pub changes: Option<Changes>,
 }
 
@@ -159,7 +159,7 @@ impl CallEnd {
         }
     }
 
-    /// The same end, marked as having held a message without sending it.
+    /// The same end, marked as held without acting.
     #[must_use]
     pub const fn with_held(mut self) -> Self {
         self.held = true;
@@ -246,16 +246,17 @@ pub trait UsageHook: Send + Sync + 'static {
     }
 
     /// Whether to hold this call for the user's yes rather than act at once.
-    /// Only tools that can hold a call ask: `send_message` and
-    /// `reply_to_message`, after checking their addresses and without a
-    /// `hold_id`. A confirming call takes its hold before `before_send`;
-    /// a holding call never asks `before_send` and ends with [`CallEnd::held`].
-    /// Arguments are parsed parameters, including defaults, without `hold_id`.
-    /// The default is no.
+    /// `send_message` and `reply_to_message` ask after checking their inputs.
+    /// `delete_message` asks for a non-dry-run call with `ids`, a selection, or
+    /// `permanent: true`, with targets to delete. Confirming calls don't ask.
+    /// A held call never asks `before_send` and ends with [`CallEnd::held`].
+    /// A bulk `move_message` asks even on a dry run: yes refuses a trash
+    /// destination instead of holding. If deciding by tool, answer as for a bulk delete.
+    /// Arguments are parsed parameters, including defaults, without `hold_id`
+    /// or the ids listed for a selection. The default is no.
     ///
-    /// A hold instructs the agent to show the exact message and ask, not
-    /// proof of the user's yes: an agent can make both calls. Keep the
-    /// app's own confirmation prompt on.
+    /// A hold tells the agent to ask the user; it isn't proof of the user's yes.
+    /// Keep the app's own confirmation prompt on.
     fn holds<'a>(&'a self, call: ToolCall<'a>) -> HoldFuture<'a> {
         let _ = call;
         Box::pin(std::future::ready(false))
@@ -272,7 +273,7 @@ pub trait UsageHook: Send + Sync + 'static {
     /// tool error or a protocol error. A search that answered gives how
     /// many messages it matched ([`CallEnd::found`]). The server learns of
     /// a refused message and of the count through its request log, which
-    /// its router and `ServerBuilder` install. A call that held a message
+    /// its router and `ServerBuilder` install. A call held for confirmation
     /// ends `Done` with [`CallEnd::held`], also through that log. A move,
     /// flag change or delete can report a dry run or the change count from
     /// the tool's answer ([`CallEnd::changes`]). [`Changes::Exact`] is absent

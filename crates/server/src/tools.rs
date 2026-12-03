@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 use axum::http::request::Parts;
 use postkeep_auth::{
     Authenticated, CallEnd, Changes, Outbox, Outcome, Refusal, Sending, ToolCall, ToolErrorCode,
-    UnreadableRules, UsageHook, filter_rule_limit, unreadable_rules,
+    UnreadableRules, UsageHook, filter_rule_limit, hold_id, unreadable_rules,
 };
 use postkeep_mail::invisible::{email_address, senders, visible};
 use postkeep_mail::{
@@ -183,27 +183,118 @@ fn hold_ttl(ends: Option<i64>) -> Duration {
 /// Soft cap of unexpired holds per caller and mailbox.
 const MOST_HELD: i64 = 20;
 const NOT_A_YES: &str = "a request to send it is not a yes";
-const NO_HOLD: &str = "Not sent: no held message has this hold_id here. It may have been sent already, \
-    have expired, or have been held from another mailbox or app. Call the tool without hold_id to \
-    hold the message again.";
-const MOST_WAITING: &str = "Not sent: too many messages already wait for the user's yes on this \
-    mailbox. Ask the user about them, or wait for them to expire.";
-const HOLD_FAILED: &str = "could not read or store the held message";
+const NOT_A_DELETE_YES: &str = "a request to delete is not a yes";
 const AFTER_TAKE: &str = "This hold is used up: to try again, call the tool without hold_id.";
+const DELETE_LISTING_TIMEOUT: &str = "Not deleted: searching took all the time, so the hold stays: \
+    call again with the same hold_id.";
 
-fn different_hold() -> String {
-    format!(
-        "Not sent: these arguments differ from the held message. Call the tool without hold_id \
-        to hold this version, then show it to the user and ask, unless they have already seen \
-        exactly this version and said yes to it; {NOT_A_YES}."
-    )
+#[derive(Clone, Copy)]
+enum HoldWords {
+    Send,
+    Delete,
 }
 
-fn hold_id_description() -> String {
+impl HoldWords {
+    const fn words(self) -> (&'static str, &'static str, &'static str, &'static str) {
+        match self {
+            Self::Send => ("Not sent", "message", "sent", "messages"),
+            Self::Delete => ("Not deleted", "delete", "made", "calls"),
+        }
+    }
+
+    fn missing(self) -> String {
+        let (prefix, noun, done, _) = self.words();
+        format!(
+            "{prefix}: no held {noun} has this hold_id here. It may have been {done} already, \
+            have expired, or have been held from another mailbox or app. Call the tool without \
+            hold_id to hold the {noun} again."
+        )
+    }
+
+    fn busy(self) -> String {
+        let (prefix, _, _, plural) = self.words();
+        format!(
+            "{prefix}: too many {plural} already wait for the user's yes on this mailbox. \
+            Ask the user about them, or wait for them to expire."
+        )
+    }
+
+    fn differs(self) -> String {
+        let (prefix, noun, _, _) = self.words();
+        let (listed, next) = match self {
+            Self::Send => ("", format!("this version, then show it to the user and ask, unless they \
+                have already seen exactly this version and said yes to it; {NOT_A_YES}.")),
+            Self::Delete => (", or the messages this selection lists now,", "it again, tell the user \
+                that what it deletes has changed, and ask again before confirming the new hold, \
+                even if it looks the same: a yes given before this answer doesn't cover it, not even \
+                a yes to the whole search.".to_owned()),
+        };
+        format!(
+            "{prefix}: these arguments{listed} differ from the held {noun}. Call the tool \
+            without hold_id to hold {next}"
+        )
+    }
+
+    fn handle_description(self) -> String {
+        let (rule, action, seen, no) = match self {
+            Self::Send => ("every send", "send that message", "has seen it", NOT_A_YES),
+            Self::Delete => (
+                "deletes",
+                "make that delete",
+                "has been told what it deletes",
+                NOT_A_DELETE_YES,
+            ),
+        };
+        format!(
+            "Only where the user confirms {rule}: the hold_id of a held answer, to {action} \
+            once the user {seen} and said yes to it; {no}. Pass it with exactly the same other \
+            arguments as the call that held it."
+        )
+    }
+}
+
+fn delete_next(
+    id: &str,
+    expires_at: &str,
+    listed: Option<(usize, bool)>,
+    permanent: bool,
+) -> String {
+    let ask = if let Some((n, more)) = listed {
+        let later = if more {
+            "; more match after them, and each later call deletes the next ones that \
+            match when it runs and is held again"
+        } else {
+            ""
+        };
+        let rest = if more {
+            ", and that later calls delete the rest of what it matches"
+        } else {
+            ""
+        };
+        format!(
+            "the user confirms deletes of many messages. This call deletes the {n} messages this \
+            selection lists now{later}. Tell the user the search (folder and filters) and how many \
+            this call deletes{rest}. Ask whether to delete them, unless they have already said yes to \
+            deleting everything this search matches"
+        )
+    } else if permanent {
+        "the user confirms every permanent delete. Tell the user which message this removes for good, \
+            by sender and subject, and that it can't be undone, and ask whether to delete it, \
+            unless they have already been told this and said yes to it".to_owned()
+    } else {
+        "the user confirms deletes of many messages. Tell the user what this deletes: how many \
+            messages and which, by sender and subject as your search showed them. Ask whether to \
+            delete them, unless they have already been told this and said yes to it"
+            .to_owned()
+    };
+    let changed = if listed.is_some() {
+        " If this call's messages change first, nothing is deleted."
+    } else {
+        ""
+    };
     format!(
-        "Only where the user confirms every send: the hold_id of a held answer, to send that \
-        message once the user has seen it and said yes to it; {NOT_A_YES}. Pass it with exactly \
-        the same other arguments as the call that held it."
+        "Not deleted: {ask}; {NOT_A_DELETE_YES}. Only after their yes, call delete_message \
+        again with exactly the same arguments and hold_id \"{id}\".{changed} This hold ends at {expires_at}."
     )
 }
 
@@ -1237,7 +1328,7 @@ pub struct GetMessageParams {
 pub struct SendParams {
     /// The handle of a held send.
     #[serde(default)]
-    #[schemars(description = hold_id_description())]
+    #[schemars(description = HoldWords::Send.handle_description())]
     pub hold_id: Option<String>,
     /// Recipients, as `alice@example.com` or `Alice <alice@example.com>`.
     pub to: Vec<String>,
@@ -1310,7 +1401,7 @@ pub struct CreateDraftParams {
 pub struct ReplyParams {
     /// The handle of a held send.
     #[serde(default)]
-    #[schemars(description = hold_id_description())]
+    #[schemars(description = HoldWords::Send.handle_description())]
     pub hold_id: Option<String>,
     #[doc = id_doc!()]
     #[serde(default)]
@@ -1382,7 +1473,7 @@ pub struct FlagParams {
 }
 
 /// Parameters for `move_message`.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MoveParams {
     #[doc = id_doc!()]
@@ -1411,7 +1502,7 @@ pub struct MoveParams {
 }
 
 /// Parameters for `delete_message`.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DeleteParams {
     #[doc = id_doc!()]
@@ -1438,6 +1529,10 @@ pub struct DeleteParams {
     #[doc = list_all_doc!()]
     #[serde(default)]
     pub list_all: bool,
+    /// Handle of a held delete, after the user has said yes to it.
+    #[schemars(description = HoldWords::Delete.handle_description())]
+    #[serde(default)]
+    pub hold_id: Option<String>,
 }
 
 /// Parameters for `create_folder`.
@@ -1801,7 +1896,15 @@ pub struct SendOutput {
     /// What happened with the copy in the Sent folder.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sent_copy: Option<String>,
-    /// A held message's single-use handle.
+    /// Confirmation details, present only on a held answer.
+    #[serde(flatten)]
+    pub hold: Hold,
+}
+
+/// Confirmation details shared by tools that can hold a call.
+#[derive(Debug, Default, Serialize, JsonSchema)]
+pub struct Hold {
+    /// A held call's single-use handle.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hold_id: Option<String>,
     /// When the hold ends, in RFC 3339.
@@ -1812,15 +1915,23 @@ pub struct SendOutput {
     pub next: Option<String>,
 }
 
+impl Hold {
+    const fn waiting(id: String, expires_at: String, next: String) -> Self {
+        Self {
+            hold_id: Some(id),
+            expires_at: Some(expires_at),
+            next: Some(next),
+        }
+    }
+}
+
 impl SendOutput {
     fn sent(sent: SentMessage) -> Self {
         Self {
             status: SendStatus::Sent,
             message_id: Some(sent.message_id),
             sent_copy: Some(describe_sent_copy(sent.sent_copy)),
-            hold_id: None,
-            expires_at: None,
-            next: None,
+            hold: Hold::default(),
         }
     }
 }
@@ -1966,6 +2077,17 @@ pub struct ChangeOutput {
     pub unmapped_ids: Vec<String>,
 }
 
+/// Result of `delete_message`, with optional confirmation details.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DeleteOutput {
+    /// Delete result and counts.
+    #[serde(flatten)]
+    pub change: ChangeOutput,
+    /// Confirmation details, present only on a held answer.
+    #[serde(flatten)]
+    pub hold: Hold,
+}
+
 impl ChangeOutput {
     const fn sentence(result: String, counts: Counts) -> Self {
         Self {
@@ -2065,7 +2187,9 @@ fn count(n: usize) -> String {
 
 fn change_words(change: &Change, dry: bool) -> String {
     match change {
-        Change::Move(folder) => format!("{} to {folder}", if dry { "move" } else { "moved" }),
+        Change::Move { name: folder, .. } => {
+            format!("{} to {folder}", if dry { "move" } else { "moved" })
+        }
         Change::Trash => format!("{} to the trash", if dry { "move" } else { "moved" }),
         Change::Flags { read, flagged } => {
             let words: Vec<_> = [
@@ -2093,7 +2217,7 @@ fn change_words(change: &Change, dry: bool) -> String {
 
 const fn move_destination(change: &Change) -> Option<&str> {
     match change {
-        Change::Move(folder) => Some(folder.as_str()),
+        Change::Move { name: folder, .. } => Some(folder.as_str()),
         Change::Trash => Some("the trash folder"),
         Change::Flags { .. } => None,
     }
@@ -2122,7 +2246,7 @@ fn single_summary(out: &ChangeOutcome, change: &Change) -> Result<String, ToolEr
             "message {} is already in {}",
             out.id,
             match change {
-                Change::Move(folder) => folder.as_str(),
+                Change::Move { name: folder, .. } => folder.as_str(),
                 _ => "Trash",
             }
         )
@@ -2136,7 +2260,7 @@ fn single_summary(out: &ChangeOutcome, change: &Change) -> Result<String, ToolEr
             Change::Flags { .. } => {
                 format!("message {} {}", out.id, change_words(change, false))
             }
-            Change::Move(folder) => format!("moved message {} to {folder}", out.id),
+            Change::Move { name: folder, .. } => format!("moved message {} to {folder}", out.id),
             Change::Trash => format!("moved message {} to the trash", out.id),
         };
         if let Some(folder) = move_destination(change) {
@@ -3117,7 +3241,9 @@ impl MailTools {
             read: params.read,
             flagged: params.flagged,
         };
-        self.act(&parts, action_params!(params), change, false)
+        let inputs = action_params!(params).selectors(false)?;
+        let targets = self.targets(&parts, inputs, &change, false).await?;
+        self.act(&parts, targets, change, false, false)
             .await
             .map(Json)
     }
@@ -3125,7 +3251,7 @@ impl MailTools {
     /// Moves messages to another folder.
     #[tool(
         title = "Move message",
-        description = "Move messages to another folder. To archive, move to the folder list_folders marks archive (All Mail on Gmail). Ids from current Outlook searches and Gmail ids (Sign in with Google) stay the same; on IMAP accounts, Gmail with an app password too, a moved message's old id finds nothing. Use the new ids in new_ids; for unmapped_ids, search the destination.",
+        description = "Move messages to another folder. To archive, move to the folder list_folders marks archive (All Mail on Gmail). Ids from current Outlook searches and Gmail ids (Sign in with Google) stay the same; on IMAP accounts, Gmail with an app password too, a moved message's old id finds nothing. Use the new ids in new_ids; for unmapped_ids, search the destination. To move many to the trash, use delete_message.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -3138,8 +3264,17 @@ impl MailTools {
         Extension(parts): Extension<Parts>,
         Parameters(params): Parameters<MoveParams>,
     ) -> Result<Json<ChangeOutput>, ToolError> {
-        let change = Change::Move(params.destination.clone());
-        self.act(&parts, action_params!(params), change, false)
+        let arguments = serde_json::to_value(&params)
+            .map_err(|_| invalid_input("could not read the move arguments"))?;
+        let name = params.destination;
+        let inputs = action_params!(params).selectors(false)?;
+        let refuse_trash = inputs.bulk
+            && self
+                .asks_to_hold(&parts, "move_message", &arguments)
+                .await?;
+        let change = Change::Move { name, refuse_trash };
+        let targets = self.targets(&parts, inputs, &change, false).await?;
+        self.act(&parts, targets, change, false, false)
             .await
             .map(Json)
     }
@@ -3147,7 +3282,7 @@ impl MailTools {
     /// Deletes messages.
     #[tool(
         title = "Delete message",
-        description = "Delete messages: moves them to the trash, or removes one for good with permanent=true (not on Gmail; cannot be undone; confirm with the user first). When trashing, use the new ids in new_ids; for unmapped_ids, search the trash.",
+        description = "Delete messages: moves them to the trash, or removes one for good with permanent=true (not on Gmail; cannot be undone; confirm with the user first). When trashing, use the new ids in new_ids; for unmapped_ids, search the trash. Where the user confirms deletes, a non-dry-run call with ids (even one), a selection that lists messages to delete, or permanent=true answers hold_id and next and deletes nothing: call again with the same arguments and that hold_id only after the user has been told what it deletes and said yes to it; a request to delete is not a yes.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -3159,11 +3294,47 @@ impl MailTools {
         &self,
         Extension(parts): Extension<Parts>,
         Parameters(params): Parameters<DeleteParams>,
-    ) -> Result<Json<ChangeOutput>, ToolError> {
+    ) -> Result<Json<DeleteOutput>, ToolError> {
+        let mut arguments = serde_json::to_value(&params)
+            .map_err(|_| invalid_input("could not read the delete arguments"))?;
+        let confirms = arguments.as_object().and_then(hold_id).is_some();
         let permanent = params.permanent;
-        self.act(&parts, action_params!(params), Change::Trash, permanent)
+        let inputs = action_params!(params).selectors(permanent)?;
+        let ask = inputs.mode == Mode::Act && (permanent || inputs.bulk);
+        let targets = self
+            .targets(&parts, inputs, &Change::Trash, permanent)
+            .await?;
+        let ids = delete_selection(targets.listed.as_ref(), confirms)?;
+        let ask = ask && !ids.is_some_and(<[_]>::is_empty);
+        if let Some((id, expires_at)) = self
+            .hold(&parts, "delete_message", &mut arguments, ask, HOLD_TTL, ids)
+            .await?
+        {
+            let listed = match &targets.listed {
+                Some(Selected::Matches { ids, more, .. }) => Some((ids.len(), *more)),
+                _ => None,
+            };
+            let result = listed.map_or_else(
+                || "held for the user's yes; nothing deleted".to_owned(),
+                |(n, more)| {
+                    let more = if more { "; more match after them" } else { "" };
+                    format!("held for the user's yes: {n} messages match in this call{more}; nothing deleted")
+                },
+            );
+            let next = delete_next(&id, &expires_at, listed, permanent);
+            return Ok(Json(DeleteOutput {
+                change: ChangeOutput::sentence(result, Counts::default()),
+                hold: Hold::waiting(id, expires_at, next),
+            }));
+        }
+        let change = self
+            .act(&parts, targets, Change::Trash, permanent, confirms)
             .await
-            .map(Json)
+            .map_err(|error| after_take(error, confirms))?;
+        Ok(Json(DeleteOutput {
+            change,
+            hold: Hold::default(),
+        }))
     }
 
     /// Creates a folder.
@@ -3770,16 +3941,96 @@ fn decode_selection(value: &str, parts: &Parts) -> Result<SearchSelection, ToolE
     })
 }
 
+struct Targets {
+    inputs: ActionInputs,
+    listed: Option<Selected>,
+    mailbox: Option<Mailbox>,
+    deadline: Instant,
+}
+
+fn delete_selection(
+    listed: Option<&Selected>,
+    confirms: bool,
+) -> Result<Option<&[Selector]>, ToolError> {
+    match listed {
+        Some(Selected::Matches { ids, .. }) => Ok(Some(ids)),
+        Some(Selected::Done(result)) if confirms && result == SEARCH_TIME_EXHAUSTED => Err(
+            ToolError::new(ToolErrorCode::Timeout, DELETE_LISTING_TIMEOUT),
+        ),
+        Some(Selected::Done(_)) => Ok(Some(&[])),
+        None => Ok(None),
+    }
+}
+
+fn has_unversioned_delete_ids(arguments: &serde_json::Value) -> bool {
+    arguments["ids"].as_array().is_some_and(|ids| {
+        ids.iter().filter_map(serde_json::Value::as_str).any(|id| {
+            crate::mailbox::id::parse_imap_id(id.trim())
+                .is_some_and(|(_, _, validity)| validity.is_none())
+        })
+    })
+}
+
+fn after_take(error: ToolError, confirms: bool) -> ToolError {
+    if confirms {
+        with_files(error, &format!(" {AFTER_TAKE}"))
+    } else {
+        error
+    }
+}
+
 impl MailTools {
+    async fn targets(
+        &self,
+        parts: &Parts,
+        inputs: ActionInputs,
+        change: &Change,
+        permanent: bool,
+    ) -> Result<Targets, ToolError> {
+        let deadline = Instant::now() + TIME_BUDGET;
+        let selection = inputs
+            .selection
+            .as_deref()
+            .map(|value| decode_selection(value, parts))
+            .transpose()?;
+        let mailbox = if selection.is_some() || permanent {
+            Some(self.mailbox(parts).await?)
+        } else {
+            None
+        };
+        let mut listed = None;
+        if let Some(mailbox) = &mailbox {
+            if let Some(selection) = selection {
+                listed = Some(
+                    mailbox
+                        .selected(&selection, change, MOST_IDS, deadline)
+                        .await
+                        .map_err(mailbox_error)?,
+                );
+            } else if permanent {
+                mailbox.deletable(&inputs.ids[0]).map_err(mailbox_error)?;
+            }
+        }
+        Ok(Targets {
+            inputs,
+            listed,
+            mailbox,
+            deadline,
+        })
+    }
+
     async fn act(
         &self,
         parts: &Parts,
-        params: ActionParams,
+        targets: Targets,
         change: Change,
         permanent: bool,
+        confirmed_delete: bool,
     ) -> Result<ChangeOutput, ToolError> {
-        let dry_run = params.dry_run;
-        let (answer, uncertain) = self.apply(parts, params, change, permanent).await?;
+        let dry_run = targets.inputs.mode == Mode::DryRun;
+        let (answer, uncertain) = self
+            .apply(parts, targets, change, permanent, confirmed_delete)
+            .await?;
         if let Some(changes) = changes_of(dry_run, answer.counts, uncertain)
             && let Some(note) = Note::of(Some(parts))
         {
@@ -3792,49 +4043,49 @@ impl MailTools {
     async fn apply(
         &self,
         parts: &Parts,
-        params: ActionParams,
+        targets: Targets,
         change: Change,
         permanent: bool,
+        confirmed_delete: bool,
     ) -> Result<(ChangeOutput, bool), ToolError> {
-        let ActionInputs {
-            mut ids,
-            selection,
-            bulk,
-            mode,
-            list_all,
-        } = params.selectors(permanent)?;
-        let deadline = Instant::now() + TIME_BUDGET;
-        let selection = selection
-            .as_deref()
-            .map(|value| decode_selection(value, parts))
-            .transpose()?;
-        let mailbox = self.mailbox(parts).await?;
-        let (more, left_out) = if let Some(selection) = selection {
-            match mailbox
-                .selected(&selection, &change, MOST_IDS, deadline)
-                .await
-                .map_err(mailbox_error)?
-            {
-                Selected::Done(result) => {
-                    return Ok((ChangeOutput::sentence(result, Counts::default()), false));
-                }
-                Selected::Matches {
-                    ids: selected,
-                    more,
-                    left_out,
-                } => {
-                    ids = selected;
-                    if ids.is_empty() {
-                        return Ok((empty_selection(left_out), false));
-                    }
-                    (Some(more), left_out)
-                }
+        let Targets {
+            inputs:
+                ActionInputs {
+                    ids,
+                    bulk,
+                    mode,
+                    list_all,
+                    ..
+                },
+            listed,
+            mailbox,
+            deadline,
+        } = targets;
+        let (ids, more, left_out) = match listed {
+            Some(Selected::Done(result)) => {
+                return Ok((ChangeOutput::sentence(result, Counts::default()), false));
             }
-        } else {
-            (None, false)
+            Some(Selected::Matches {
+                ids,
+                more,
+                left_out,
+            }) => {
+                if ids.is_empty() {
+                    return Ok((empty_selection(left_out), false));
+                }
+                (ids, Some(more), left_out)
+            }
+            None => (ids, None, false),
+        };
+        let mailbox = match mailbox {
+            Some(mailbox) => mailbox,
+            None => self.mailbox(parts).await?,
         };
         if permanent {
-            let id = mailbox.delete(&ids[0]).await.map_err(mailbox_error)?;
+            let id = mailbox
+                .delete_with_confirmation(&ids[0], confirmed_delete)
+                .await
+                .map_err(mailbox_error)?;
             let output = ChangeOutput::sentence(
                 format!("permanently deleted message {id}"),
                 Counts {
@@ -3850,7 +4101,7 @@ impl MailTools {
             IdsFrom::Caller
         };
         let outcomes = mailbox
-            .apply(&ids, ids_from, &change, mode, deadline)
+            .apply_with_confirmation(&ids, ids_from, &change, mode, deadline, confirmed_delete)
             .await
             .map_err(mailbox_error)?;
         let uncertain = outcomes
@@ -4036,13 +4287,7 @@ impl MailTools {
         None
     }
 
-    /// `prepare` checks the message and pins any original before asking to hold or taking a hold.
-    /// Sending waits for the returned future, after the hold and the usage check. A hold lasts
-    /// `ttl`.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the hold lifecycle keeps one-shot consumption and its errors together"
-    )]
+    /// Checks and pins the message before sharing the hold lifecycle with deletes.
     async fn hold_step<P, F>(
         &self,
         parts: &Parts,
@@ -4057,27 +4302,107 @@ impl MailTools {
     {
         let mut arguments = serde_json::to_value(&params)
             .map_err(|_| invalid_input("could not read the message arguments"))?;
-        let hold_id = arguments
-            .as_object_mut()
-            .and_then(|arguments| arguments.remove("hold_id"))
-            .and_then(|id| id.as_str().map(str::to_owned))
-            .filter(|id| !id.trim().is_empty());
-        let (mailbox, caller) = attachments::caller(parts)?;
+        let confirms = arguments.as_object().and_then(hold_id).is_some();
         let (forwarded, send) = prepare(params).await?;
         pin_forward(&mut arguments, forwarded.as_ref());
+        if let Some((id, expires_at)) = self
+            .hold(parts, tool, &mut arguments, true, ttl, None)
+            .await?
+        {
+            let files: Vec<FileDigest<'_>> = arguments
+                .get("attachments")
+                .map(Deserialize::deserialize)
+                .transpose()
+                .map_err(|_| invalid_input("could not read the held attachments"))?
+                .unwrap_or_default();
+            let next = next_step(tool, &id, &expires_at, &files, forwarded.as_ref());
+            return Ok(Json(SendOutput {
+                status: SendStatus::Held,
+                message_id: None,
+                sent_copy: None,
+                hold: Hold::waiting(id, expires_at, next),
+            }));
+        }
+        let result = async {
+            self.check_send(parts, tool).await?;
+            send.await.map(SendOutput::sent).map(Json)
+        }
+        .await;
+        result.map_err(|error| after_take(error, confirms))
+    }
+
+    async fn asks_to_hold(
+        &self,
+        parts: &Parts,
+        tool: &str,
+        arguments: &serde_json::Value,
+    ) -> Result<bool, ToolError> {
+        let Some(usage) = self.context.usage.as_deref() else {
+            return Ok(false);
+        };
+        let caller = parts
+            .extensions
+            .get::<Authenticated>()
+            .ok_or_else(|| ToolError::new(ToolErrorCode::AuthRequired, "not authenticated"))?;
+        let selected = match parts.extensions.get::<Selection>() {
+            Some(Selection::Mailbox(account)) => Some(account),
+            _ => None,
+        };
+        let call = ToolCall::new(tool, caller)
+            .with_arguments(arguments.as_object())
+            .with_mailbox(selected);
+        Ok(usage.holds(call).await)
+    }
+
+    /// Take a given handle once, or store a new hold if the hook asks.
+    async fn hold(
+        &self,
+        parts: &Parts,
+        tool: &str,
+        arguments: &mut serde_json::Value,
+        ask: bool,
+        ttl: Duration,
+        listed: Option<&[Selector]>,
+    ) -> Result<Option<(String, String)>, ToolError> {
+        let handle = arguments.as_object().and_then(hold_id).map(str::to_owned);
+        if let Some(arguments) = arguments.as_object_mut() {
+            arguments.remove("hold_id");
+        }
+        if handle.is_none() && (!ask || !self.asks_to_hold(parts, tool, arguments).await?) {
+            return Ok(None);
+        }
+        if let Some(listed) = listed {
+            // Only the fingerprint sees the selection's ids; the hook sees the parsed call.
+            let mut ids: Vec<_> = listed
+                .iter()
+                .filter_map(|selector| selector.id.as_deref())
+                .collect();
+            ids.sort_unstable();
+            arguments["selected_ids"] = serde_json::json!(ids);
+        }
+        let words = if tool == "delete_message" {
+            HoldWords::Delete
+        } else {
+            HoldWords::Send
+        };
+        let (mailbox, caller) = attachments::caller(parts)?;
         let held = HeldSend {
             account: &mailbox,
             principal: &caller.principal,
             app: &caller.client_id,
-            id: hold_id.as_deref().unwrap_or_default(),
+            id: handle.as_deref().unwrap_or_default(),
             tool,
-            arguments: &arguments,
+            arguments,
         };
         let store_error = |error: StoreError| {
-            tracing::error!(error = %error, "could not read or store a held message");
-            ToolError::new(ToolErrorCode::ProviderUnavailable, HOLD_FAILED)
+            tracing::error!(error = %error, "could not read or store a held call");
+            let (_, noun, _, _) = words.words();
+            ToolError::new(
+                ToolErrorCode::ProviderUnavailable,
+                format!("could not read or store the held {noun}"),
+            )
         };
-        if hold_id.is_some() {
+        if handle.is_some() {
             match self
                 .context
                 .store
@@ -4085,84 +4410,46 @@ impl MailTools {
                 .await
                 .map_err(store_error)?
             {
-                HeldSendMatch::Matched => {}
+                HeldSendMatch::Matched => return Ok(None),
                 HeldSendMatch::Differs => {
-                    return Err(ToolError::new(
-                        ToolErrorCode::HoldMismatch,
-                        different_hold(),
-                    ));
+                    return Err(ToolError::new(ToolErrorCode::HoldMismatch, words.differs()));
                 }
                 HeldSendMatch::Missing => {
-                    return Err(ToolError::new(ToolErrorCode::HoldExpired, NO_HOLD));
+                    return Err(ToolError::new(ToolErrorCode::HoldExpired, words.missing()));
                 }
             }
         }
-        let result = async {
-            let selected = match parts.extensions.get::<Selection>() {
-                Some(Selection::Mailbox(account)) => Some(account),
-                _ => None,
-            };
-            let call = ToolCall::new(tool, caller)
-                .with_arguments(arguments.as_object())
-                .with_mailbox(selected);
-            if hold_id.is_none()
-                && let Some(usage) = self.context.usage.as_deref()
-                && usage.holds(call).await
-            {
-                let files: Vec<FileDigest<'_>> = arguments
-                    .get("attachments")
-                    .map(Deserialize::deserialize)
-                    .transpose()
-                    .map_err(|_| invalid_input("could not read the held attachments"))?
-                    .unwrap_or_default();
-                let id = pkce::random_token().map_err(|_| {
-                    ToolError::new(
-                        ToolErrorCode::ProviderUnavailable,
-                        "could not make a hold id",
-                    )
-                })?;
-                let expires_at = self
-                    .context
-                    .store
-                    .hold_send(HeldSend { id: &id, ..held }, ttl, MOST_HELD)
-                    .await
-                    .map_err(store_error)?
-                    .ok_or_else(|| ToolError::new(ToolErrorCode::Busy, MOST_WAITING))?;
-                let expires_at = rfc3339(expires_at).ok_or_else(|| {
-                    ToolError::new(
-                        ToolErrorCode::ProviderUnavailable,
-                        "could not read the hold expiry",
-                    )
-                })?;
-                if let Some(note) = Note::of(Some(parts)) {
-                    note.held();
-                }
-                return Ok(Json(SendOutput {
-                    status: SendStatus::Held,
-                    message_id: None,
-                    sent_copy: None,
-                    next: Some(next_step(
-                        tool,
-                        &id,
-                        &expires_at,
-                        &files,
-                        forwarded.as_ref(),
-                    )),
-                    hold_id: Some(id),
-                    expires_at: Some(expires_at),
-                }));
-            }
-            self.check_send(parts, tool).await?;
-            send.await.map(SendOutput::sent).map(Json)
+        if matches!(words, HoldWords::Delete) && has_unversioned_delete_ids(arguments) {
+            return Err(ToolError::new(
+                ToolErrorCode::StaleId,
+                "Not deleted: a held delete needs IMAP ids with a folder UIDVALIDITY. If the \
+                 folder reports one, call search_messages again and use the ids it gives. Otherwise \
+                 held bulk deletion is unavailable for this folder.",
+            ));
         }
-        .await;
-        result.map_err(|error| {
-            if hold_id.is_some() {
-                with_files(error, &format!(" {AFTER_TAKE}"))
-            } else {
-                error
-            }
-        })
+        let id = pkce::random_token().map_err(|_| {
+            ToolError::new(
+                ToolErrorCode::ProviderUnavailable,
+                "could not make a hold id",
+            )
+        })?;
+        let expires_at = self
+            .context
+            .store
+            .hold_send(HeldSend { id: &id, ..held }, ttl, MOST_HELD)
+            .await
+            .map_err(store_error)?
+            .ok_or_else(|| ToolError::new(ToolErrorCode::Busy, words.busy()))?;
+        let expires_at = rfc3339(expires_at).ok_or_else(|| {
+            ToolError::new(
+                ToolErrorCode::ProviderUnavailable,
+                "could not read the hold expiry",
+            )
+        })?;
+        if let Some(note) = Note::of(Some(parts)) {
+            note.held();
+        }
+        Ok(Some((id, expires_at)))
     }
 
     /// Asks the usage hook whether the caller may send a message, or a
@@ -4445,9 +4732,9 @@ fn redact_delivery_summary(
 mod tests {
     use super::{
         Attachment, AttachmentInfo, EmailAddress, GetMessageParams, MailTools, NOT_A_YES,
-        RequestedBodyFormat, SendParams, SentCopy, Summary, describe_sent_copy, different_hold,
-        format_address, forward, inline_images, message_summary, next_page_offset, next_step,
-        pin_forward, redact_delivery_summary, upload_next,
+        RequestedBodyFormat, SendParams, SentCopy, Summary, describe_sent_copy, format_address,
+        forward, inline_images, message_summary, next_page_offset, next_step, pin_forward,
+        redact_delivery_summary, upload_next,
     };
     use postkeep_auth::ToolErrorCode;
     use postkeep_mail::MessageFlags;
@@ -4703,7 +4990,10 @@ mod tests {
                 format!("message {imap} marked as read and flagged"),
             ),
             (
-                Change::Move("Archive".to_owned()),
+                Change::Move {
+                    name: "Archive".to_owned(),
+                    refuse_trash: false,
+                },
                 "graph.old-1",
                 "moved message graph.old-1 to Archive; its new id is new-1".to_owned(),
             ),
@@ -4778,7 +5068,10 @@ mod tests {
             )
             .unwrap()
         };
-        let moved = Change::Move("Archive".to_owned());
+        let moved = Change::Move {
+            name: "Archive".to_owned(),
+            refuse_trash: false,
+        };
         let imap_id = crate::mailbox::id::imap_id("INBOX", 88, Some(7));
         let already = ok(&imap_id, "already there", &moved);
         assert_eq!(
@@ -4825,7 +5118,10 @@ mod tests {
             new_id: new_id.map(str::to_owned),
             error: None,
         };
-        let moved = Change::Move("Archive".to_owned());
+        let moved = Change::Move {
+            name: "Archive".to_owned(),
+            refuse_trash: false,
+        };
         for (mode, change, ids, expected) in [
             (
                 Mode::Act,
@@ -4864,7 +5160,10 @@ mod tests {
     #[test]
     fn bulk_move_ids_are_capped_independently_and_serialized_in_order() {
         use super::{Change, ChangeOutcome, IMAP_PREFIX, Mode, Status, summary};
-        let archive = Change::Move("Archive".to_owned());
+        let archive = Change::Move {
+            name: "Archive".to_owned(),
+            refuse_trash: false,
+        };
         for (change, destination, mapped, unmapped, omission) in [
             (&archive, "Archive", 50, 50, None),
             (&archive, "Archive", 51, 50, Some("new ids")),
@@ -4962,7 +5261,10 @@ mod tests {
     fn change_summary_counts_a_preview_with_an_unchecked_destination() {
         use super::{Change, ChangeOutcome, Mode, Status, single_summary, summary};
         let caveat = "the source folder doesn't show what the destination already held";
-        let change = Change::Move("INBOX".to_owned());
+        let change = Change::Move {
+            name: "INBOX".to_owned(),
+            refuse_trash: false,
+        };
         let out = || ChangeOutcome {
             id: "id".to_owned(),
             status: Status::Ok,
@@ -5119,7 +5421,10 @@ mod tests {
                 read: Some(true),
                 flagged: Some(true),
             },
-            Change::Move("Archive".to_owned()),
+            Change::Move {
+                name: "Archive".to_owned(),
+                refuse_trash: false,
+            },
             Change::Trash,
         ] {
             for pattern in 0..625usize {
@@ -5180,7 +5485,10 @@ mod tests {
             .collect();
         let out = summary(
             outcomes,
-            &Change::Move("Archive".to_owned()),
+            &Change::Move {
+                name: "Archive".to_owned(),
+                refuse_trash: false,
+            },
             Mode::Act,
             true,
             false,
@@ -5251,7 +5559,13 @@ mod tests {
     fn failed_imap_selection_moves_append_one_copy_warning() {
         use super::{Change, ChangeOutcome, Mode, Status, summary};
         for (change, destination) in [
-            (Change::Move("Archive".to_owned()), "Archive"),
+            (
+                Change::Move {
+                    name: "Archive".to_owned(),
+                    refuse_trash: false,
+                },
+                "Archive",
+            ),
             (Change::Trash, "the trash folder"),
         ] {
             for more in [false, true] {
@@ -5334,7 +5648,58 @@ mod tests {
             assert!(next.contains(NOT_A_YES));
             assert!(next.contains(shown), "{next}");
         }
-        assert!(different_hold().contains(NOT_A_YES));
+        assert!(super::HoldWords::Send.differs().contains(NOT_A_YES));
+        let tool = MailTools::delete_message_tool_attr();
+        let clause = super::NOT_A_DELETE_YES;
+        assert!(tool.description.as_deref().unwrap().contains(clause));
+        assert!(
+            tool.input_schema["properties"]["hold_id"]["description"]
+                .as_str()
+                .unwrap()
+                .contains(clause)
+        );
+        for (listed, permanent) in [
+            (None, false),
+            (None, true),
+            (Some((2, false)), false),
+            (Some((2, true)), false),
+        ] {
+            assert!(super::delete_next("handle", "expiry", listed, permanent).contains(clause));
+        }
+        let differs = super::HoldWords::Delete.differs();
+        assert!(differs.contains("ask again before confirming the new hold"));
+        assert!(differs.contains("not even a yes to the whole search"));
+    }
+
+    #[test]
+    fn delete_confirmation_uses_the_list_or_leaves_a_timed_out_hold_alone() {
+        for ids in [vec![], vec![super::Selector::default()]] {
+            let n = ids.len();
+            let listed = super::Selected::Matches {
+                ids,
+                more: false,
+                left_out: false,
+            };
+            assert_eq!(
+                super::delete_selection(Some(&listed), true)
+                    .unwrap()
+                    .unwrap()
+                    .len(),
+                n
+            );
+        }
+        let done = super::Selected::Done("already as asked".to_owned());
+        assert_eq!(
+            super::delete_selection(Some(&done), true).unwrap(),
+            Some(&[][..])
+        );
+        let timed_out = super::Selected::Done(super::SEARCH_TIME_EXHAUSTED.to_owned());
+        let error = super::delete_selection(Some(&timed_out), true).unwrap_err();
+        assert_eq!(error.message(), super::DELETE_LISTING_TIMEOUT);
+        assert_eq!(
+            super::delete_selection(Some(&timed_out), false).unwrap(),
+            Some(&[][..])
+        );
     }
 
     #[test]

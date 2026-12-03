@@ -201,6 +201,12 @@ enum Folder {
     AllMail,
 }
 
+impl Folder {
+    fn is_trash(&self) -> bool {
+        matches!(self, Self::Label(label) if label == "TRASH")
+    }
+}
+
 impl GmailMessage {
     fn flags(&self) -> MessageFlags {
         let has = |label: &str| self.label_ids.iter().any(|id| id == label);
@@ -519,7 +525,7 @@ impl GmailMailbox {
             });
             left_out = true;
             if ids.is_empty()
-                && let Change::Move(name) = change
+                && let Change::Move { name, .. } = change
             {
                 return Ok(Selected::own_folder(name, change, false));
             }
@@ -686,7 +692,16 @@ impl GmailMailbox {
 
     async fn destination(&self, change: &Change) -> MailboxResult<Option<Folder>> {
         match change {
-            Change::Move(name) => self.resolve(name).await.map(Some),
+            Change::Move { name, refuse_trash } => {
+                let folder = self.resolve(name).await?;
+                if *refuse_trash && folder.is_trash() {
+                    return Err(MailboxError::coded(
+                        ToolErrorCode::InvalidInput,
+                        super::BULK_TRASH_REFUSAL,
+                    ));
+                }
+                Ok(Some(folder))
+            }
             Change::Trash => Ok(Some(Folder::Label("TRASH".to_owned()))),
             Change::Flags { .. } => Ok(None),
         }
@@ -707,7 +722,7 @@ impl GmailMailbox {
                     None => {}
                 }
             }
-            Change::Move(_) | Change::Trash => {
+            Change::Move { .. } | Change::Trash => {
                 if let Some(Folder::Label(label)) = self.destination(change).await? {
                     add.push(label);
                 }
@@ -951,8 +966,7 @@ impl GmailMailbox {
             ToolErrorCode::Unsupported,
             "Gmail accounts cannot delete messages permanently through this server (that \
              would need full access to the mailbox). Delete without `permanent` to move it \
-             to Trash; Gmail empties Trash after 30 days."
-                .to_owned(),
+             to Trash; Gmail empties Trash after 30 days.",
         ))
     }
 
@@ -1205,7 +1219,7 @@ fn keeps_source_label(source: &Folder) -> bool {
 }
 
 fn keeps_folder(source: &Folder, destination: Option<&Folder>, change: &Change) -> bool {
-    matches!(change, Change::Move(_))
+    matches!(change, Change::Move { .. })
         && keeps_source_label(source)
         && matches!(destination, Some(Folder::Label(label)) if !matches!(label.as_str(), "SPAM" | "TRASH"))
 }
@@ -1260,6 +1274,20 @@ fn gmail_error(err: ApiError) -> MailboxError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_resolved_trash_label_is_guarded() {
+        for (name, is_trash) in [
+            ("Trash", true),
+            ("Deleted Messages", true),
+            ("TRASH", true),
+            ("INBOX", false),
+            ("All Mail", false),
+        ] {
+            assert_eq!(system_folder(name).unwrap().is_trash(), is_trash);
+        }
+        assert!(!Folder::Label("Label_123".to_owned()).is_trash());
+    }
 
     #[test]
     fn maps_imap_names_to_system_labels() {
@@ -1347,7 +1375,10 @@ mod tests {
 
     #[test]
     fn kept_folders_share_the_move_label_rule_and_exempt_spam_trash_and_archive() {
-        let move_to = Change::Move("Receipts".to_owned());
+        let move_to = Change::Move {
+            name: "Receipts".to_owned(),
+            refuse_trash: false,
+        };
         for source in ["INBOX", "SPAM", "TRASH", "Receipts", "All Mail"] {
             let source = system_folder(source).unwrap_or_else(|| Folder::Label(source.to_owned()));
             assert_eq!(
