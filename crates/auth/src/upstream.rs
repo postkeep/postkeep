@@ -355,10 +355,8 @@ async fn finish_accepted(
         Err(err) => return sign_in_failed(provider, &err),
     };
     let revoke_unused = || async {
-        if let Some(refresh) = token.refresh_token.as_ref()
-            && let Err(err) = client.revoke(provider, refresh).await
-        {
-            tracing::warn!(%provider, error = %err, "could not revoke an unused upstream grant");
+        if let Some(refresh) = token.refresh_token.as_ref() {
+            revoke_token(client, provider, refresh).await;
         }
     };
     let identity = match client.identity(provider, &token).await {
@@ -385,32 +383,31 @@ async fn finish_accepted(
             },
         );
     };
-    let mail_provider = provider.mail_provider();
-    let subject = Some(identity.subject.as_str());
     let oauth = OAuthAccount {
-        provider: mail_provider,
+        provider: provider.mail_provider(),
         subject: &identity.subject,
         email: &identity.email,
     };
-    let stored =
-        match usage::admission(state, &store, &identity.email, mail_provider, subject).await {
-            Ok(usage::Admission::Reconnect(id)) => {
-                store.reconnect_oauth_account(&id, &oauth, &tokens).await
-            }
-            Ok(usage::Admission::Add) => store.upsert_oauth_account(&oauth, &tokens).await,
-            Ok(usage::Admission::Refused(refusal)) => {
-                revoke_unused().await;
-                return pages::message(
-                    StatusCode::FORBIDDEN,
-                    "This mailbox can't be added",
-                    refusal.message(),
-                );
-            }
-            Err(err) => {
-                tracing::error!(error = %err, "storage error");
-                return pages::server_error();
-            }
-        };
+    let subject = Some(oauth.subject);
+    let check = usage::admission(state, &store, oauth.email, oauth.provider, subject);
+    let stored = match check.await {
+        Ok(usage::Admission::Reconnect(id)) => {
+            store.reconnect_oauth_account(&id, &oauth, &tokens).await
+        }
+        Ok(usage::Admission::Add) => store.upsert_oauth_account(&oauth, &tokens).await,
+        Ok(usage::Admission::Refused(refusal)) => {
+            revoke_unused().await;
+            return pages::message(
+                StatusCode::FORBIDDEN,
+                "This mailbox can't be added",
+                refusal.message(),
+            );
+        }
+        Err(_) => {
+            tracing::error!("could not check upstream sign-in admission");
+            return pages::server_error();
+        }
+    };
     let account = match stored {
         Ok(account) => account,
         Err(StoreError::AccountConflict) => {
@@ -429,7 +426,9 @@ async fn finish_accepted(
             return pages::account_deleted();
         }
         Err(err) => {
-            tracing::error!(error = %err, "storage error");
+            // Revoking a grant we cannot prove exclusive could break an existing connection.
+            let commit_unconfirmed = matches!(err, StoreError::OAuthCommitUnconfirmed(_));
+            tracing::error!(commit_unconfirmed, "upstream sign-in storage failed");
             return pages::server_error();
         }
     };
@@ -541,17 +540,7 @@ async fn accept_callback(
         return halt(expired(), true);
     }
     if let Some(error) = query.error.as_deref() {
-        // The code comes from the browser's query string; log only a
-        // plausible OAuth error code, never arbitrary text.
-        let logged = if !error.is_empty()
-            && error.len() <= 64
-            && error.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
-        {
-            error
-        } else {
-            "unrecognized"
-        };
-        tracing::info!(%provider, error = logged, "upstream sign-in not completed");
+        tracing::info!(%provider, "upstream sign-in not completed");
         let (title, detail) = not_completed(provider, error, query.error_description.as_deref());
         return halt(
             pages::message(StatusCode::BAD_REQUEST, title, &detail),
@@ -641,7 +630,7 @@ fn halt<T>(response: Response, clear_cookie: bool) -> Result<T, Box<Halt>> {
 }
 
 fn sign_in_failed(provider: UpstreamProvider, err: &OAuthError) -> Response {
-    tracing::warn!(%provider, error = %err, "upstream sign-in failed");
+    tracing::warn!(%provider, "upstream sign-in failed");
     let detail = match err {
         OAuthError::NoMailbox(_) => format!(
             "This {} account has no mailbox postkeep can reach. Work and school accounts need an Exchange Online mailbox; sign in with the account you read your mail with.",
@@ -739,13 +728,11 @@ async fn revoke_token(
     provider: UpstreamProvider,
     token: &SecretString,
 ) -> bool {
-    match client.revoke(provider, token).await {
-        Ok(()) => provider == UpstreamProvider::Google,
-        Err(err) => {
-            tracing::warn!(%provider, error = %err, "could not revoke the upstream grant");
-            false
-        }
+    if client.revoke(provider, token).await.is_err() {
+        tracing::warn!(%provider, "could not revoke the upstream grant");
+        return false;
     }
+    provider == UpstreamProvider::Google
 }
 
 #[cfg(test)]

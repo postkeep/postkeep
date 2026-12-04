@@ -11,6 +11,11 @@ pub enum StoreError {
     #[error("database error: {0}")]
     Database(#[from] sqlx::Error),
 
+    /// Committing an OAuth account and its tokens returned an error. The write
+    /// may have committed; do not revoke the grant based on this error alone.
+    #[error("could not confirm the OAuth account write committed")]
+    OAuthCommitUnconfirmed(#[source] sqlx::Error),
+
     /// Applying schema migrations failed.
     #[error("database migration failed: {0}")]
     Migrate(#[from] sqlx::migrate::MigrateError),

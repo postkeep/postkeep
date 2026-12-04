@@ -2667,6 +2667,37 @@ async fn account_page_replaces_the_password() {
         "a rejected password keeps other account sessions"
     );
 
+    let store = app.state.store();
+    sqlx::query(
+        "CREATE TRIGGER fail_session_delete BEFORE DELETE ON account_sessions \
+         BEGIN SELECT RAISE(ABORT, 'session deletion failed'); END",
+    )
+    .execute(store.pool())
+    .await
+    .unwrap();
+    let reply = app
+        .post_account(
+            "/account/password",
+            &[("csrf_token", &token), ("password", ALT_PASSWORD)],
+            Some(&cookie),
+            Some(ISSUER),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR);
+    let account = store.find_account(EMAIL).await.unwrap().unwrap();
+    let stored = store.credentials(&account.id).await.unwrap().unwrap();
+    assert!(
+        stored.password.expose_secret() == PASSWORD,
+        "write rolled back"
+    );
+    assert!(signed_in(&app.get_account(&cookie).await.body));
+    assert!(signed_in(&app.get_account(&other).await.body));
+    sqlx::query("DROP TRIGGER fail_session_delete")
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+    // The account page ends other sessions even on a same-password submission.
     let reply = app
         .post_account(
             "/account/password",

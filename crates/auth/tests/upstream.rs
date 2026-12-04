@@ -28,7 +28,7 @@ use postkeep_auth::{
 use postkeep_mail::ImapServer;
 use postkeep_store::{MasterKey, OAuthAccount, Provider, Store, StoreError, UpstreamTokens};
 use postkeep_upstream::{AppCredentials, Endpoints, Http, OAuthClient, UpstreamProvider};
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use serde_json::json;
 use tokio::runtime::Handle;
 use tower::ServiceExt;
@@ -1157,6 +1157,91 @@ async fn disallowed_or_conflicting_addresses_are_refused_and_revoked() {
             .unwrap()
             .is_none()
     );
+}
+
+#[tokio::test]
+async fn google_sign_in_does_not_revoke_on_generic_storage_errors() {
+    const FAIL_TOKEN_WRITE: &str = "CREATE TRIGGER fail_token_write BEFORE INSERT ON upstream_tokens \
+         BEGIN SELECT RAISE(ABORT, 'token write failed'); END";
+    let server = MockServer::start().await;
+    let email = "someone@example.com";
+    mock_google(&server, email).await;
+    Mock::given(method("POST"))
+        .and(path("/google-oauth/revoke"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+    for (stage, setup) in [
+        ("admission", "ALTER TABLE accounts RENAME TO unavailable"),
+        ("write", FAIL_TOKEN_WRITE),
+        ("reconnect", FAIL_TOKEN_WRITE),
+        // The statement succeeds; a constraint deferred until COMMIT fails.
+        (
+            "commit",
+            "CREATE TABLE deferred_account (id TEXT REFERENCES accounts(id) \
+             DEFERRABLE INITIALLY DEFERRED); \
+             CREATE TRIGGER defer_constraint AFTER INSERT ON upstream_tokens \
+             BEGIN INSERT INTO deferred_account VALUES ('missing'); END",
+        ),
+    ] {
+        let app = app(Some(&server), false, true, |_| {}).await;
+        let subject = "g-user-1";
+        let previous = if stage == "reconnect" {
+            // With no usage hook, a returning mailbox takes the upsert path.
+            let gmail = OAuthAccount {
+                provider: Provider::Gmail,
+                subject,
+                email,
+            };
+            let tokens = UpstreamTokens {
+                refresh_token: SecretString::from("g-previous".to_owned()),
+                access_token: None,
+                access_expires_at: None,
+                scope: String::new(),
+            };
+            Some(
+                app.store
+                    .upsert_oauth_account(&gmail, &tokens)
+                    .await
+                    .unwrap()
+                    .id,
+            )
+        } else {
+            app.state
+                .set_usage_hook(Plan::refusing("other@example.com"));
+            None
+        };
+        let (authorize, cookie) = app.start("google", None).await;
+        sqlx::raw_sql(setup)
+            .execute(app.store.pool())
+            .await
+            .unwrap();
+        let state = param(&authorize, "state").unwrap();
+        let reply = app
+            .get(
+                &format!("/oauth/google/callback?code=g-code&state={state}"),
+                Some(&cookie),
+            )
+            .await;
+        assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR, "{stage}");
+        if stage != "admission" {
+            let stored = app
+                .store
+                .account_by_subject(Provider::Gmail, subject)
+                .await
+                .unwrap();
+            assert_eq!(stored.map(|account| account.id), previous, "{stage}");
+        }
+        if let Some(id) = previous {
+            let stored = app.store.upstream_tokens(&id).await.unwrap().unwrap();
+            assert!(
+                stored.tokens.refresh_token.expose_secret() == "g-previous",
+                "failed reconnect changed the stored refresh token"
+            );
+        }
+    }
+    server.verify().await;
 }
 
 /// A sign-in whose account is deleted while it is saved keeps nothing, says

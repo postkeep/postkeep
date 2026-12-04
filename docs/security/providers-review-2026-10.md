@@ -94,8 +94,9 @@ change is missed. Test: the burst step of
 ### 4. Log injection through the callback `error` (fixed)
 
 Only reachable after the `state` and browser-binding checks, so only by the
-user who started the sign-in. The value is now logged only if it looks like
-an OAuth error code (`[a-z_]{1,64}`), else as `unrecognized`.
+user who started the sign-in. At the time of this review, the callback
+logged OAuth-shaped codes (`[a-z_]{1,64}`), or `unrecognized`. It now logs
+the provider and a fixed outcome, not the callback’s error code or text.
 
 ### 5. Unbounded provider error codes (fixed)
 
@@ -148,9 +149,10 @@ don't follow redirects and verify TLS against webpki roots.
 
 **Token handling.** Refresh and access tokens are encrypted at rest with
 the existing envelope (same KDF and contexts as IMAP passwords) and
-wrapped in `SecretString`; `Debug` output redacts them. Logs carry the
-provider, account id and error codes, never tokens, codes, `state`,
-`clientState` or push JWTs. Tokens are sent only in `Authorization`
+wrapped in `SecretString`; `Debug` output redacts them. Logs can carry a
+provider, account ID or error classification, never tokens, authorization
+codes, `state`, `clientState` or push JWTs. Callback failure logs now omit
+provider-supplied codes and text. Tokens are sent only in `Authorization`
 headers, never in URLs. A refresh rejected with `invalid_grant` marks the
 account as needing a new sign-in and stops retries; transient failures
 don't. A 401 from Graph or Gmail triggers exactly one refresh and retry.

@@ -487,9 +487,9 @@ impl OAuthClient {
         if let Err(err) = check_scopes(provider, token.scope.as_deref()) {
             // Don't leave behind a grant that will never be used.
             if let Some(refresh) = token.refresh_token.as_ref()
-                && let Err(revoke) = self.revoke(provider, refresh).await
+                && self.revoke(provider, refresh).await.is_err()
             {
-                tracing::warn!(%provider, error = %revoke, "could not revoke an incomplete grant");
+                tracing::warn!(%provider, "could not revoke an incomplete grant");
             }
             return Err(err);
         }

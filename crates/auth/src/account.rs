@@ -741,7 +741,13 @@ pub async fn update_password(
         };
     match state
         .store()
-        .reconnect_imap_account(&account.id, &account.email, &password, Some(server.id.id()))
+        .reconnect_imap_account_keeping_session(
+            &account.id,
+            &account.email,
+            &password,
+            Some(server.id.id()),
+            &session.token,
+        )
         .await
     {
         Ok(_) => {}
@@ -753,17 +759,6 @@ pub async fn update_password(
             tracing::error!(error = %err, "storage error");
             return pages::server_error();
         }
-    }
-    // A stolen session cookie, or a browser still signed in with the old
-    // password, must not keep the account page. This request's own session
-    // stays so the person who changed the password is not signed out.
-    if let Err(err) = state
-        .store()
-        .delete_other_sessions(&account.id, &session.token)
-        .await
-    {
-        tracing::error!(error = %err, "storage error");
-        return pages::server_error();
     }
     tracing::info!(account_id = %account.id, "password replaced from the account page");
     state.notify_account_changed(&account.id);

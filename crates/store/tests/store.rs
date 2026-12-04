@@ -1987,21 +1987,28 @@ async fn postgres_writers_take_the_accounts_row_before_its_sessions() {
             subject: &subject,
             email: &email,
         };
-        let a = if imap {
-            let password = secret("pw-1");
-            let imap = store.upsert_imap_account_ending_sessions(&email, &password, None);
-            imap.await.unwrap().account.id
+        let (a, replacement) = if imap {
+            let account = store.upsert_account(&email, &secret("pw-2")).await.unwrap();
+            let ciphertext: String =
+                sqlx::query_scalar("SELECT password_ciphertext FROM accounts WHERE id = $1")
+                    .bind(&account.id.0)
+                    .fetch_one(store.pool())
+                    .await
+                    .unwrap();
+            store.upsert_account(&email, &secret("pw-1")).await.unwrap();
+            (account.id, Some(ciphertext))
         } else {
-            store
-                .upsert_oauth_account(&outlook, &tokens)
-                .await
-                .unwrap()
-                .id
+            (
+                store
+                    .upsert_oauth_account(&outlook, &tokens)
+                    .await
+                    .unwrap()
+                    .id,
+                None,
+            )
         };
-        store
-            .create_session(&unique("session"), &a, ttl)
-            .await
-            .unwrap();
+        let session = unique("session");
+        store.create_session(&session, &a, ttl).await.unwrap();
         let (mut gate, pid) = lock_gate(&store, hold, &a).await;
         let (writer, id, tokens) = (store.clone(), a.clone(), tokens.clone());
         let task = tokio::spawn(async move {
@@ -2013,17 +2020,17 @@ async fn postgres_writers_take_the_accounts_row_before_its_sessions() {
             match which {
                 0 => writer.delete_account(&id).await.map(drop),
                 1 => writer
-                    .upsert_imap_account_ending_sessions(&email, &secret("pw-2"), None)
+                    .upsert_imap_account_ending_sessions(&email, &secret("pw-1"), None)
                     .await
-                    .map(drop),
+                    .map(|stored| assert!(stored.password_changed)),
                 2 => writer
                     .upsert_oauth_account(&outlook, &tokens)
                     .await
                     .map(drop),
                 3 => writer
-                    .reconnect_imap_account_ending_sessions(&id, &email, &secret("pw-2"), None)
+                    .reconnect_imap_account_ending_sessions(&id, &email, &secret("pw-1"), None)
                     .await
-                    .map(drop),
+                    .map(|stored| assert!(stored.password_changed)),
                 _ => writer
                     .reconnect_oauth_account(&id, &outlook, &tokens)
                     .await
@@ -2046,8 +2053,20 @@ async fn postgres_writers_take_the_accounts_row_before_its_sessions() {
                 "writer {which} took a row before the account's ({rows}): {locked:?}"
             );
         }
+        if let Some(ciphertext) = replacement {
+            // The writer checked pw-1, but its write actually replaces pw-2.
+            sqlx::query("UPDATE accounts SET password_ciphertext = $1 WHERE id = $2")
+                .bind(ciphertext)
+                .bind(&a.0)
+                .execute(&mut *gate)
+                .await
+                .unwrap();
+        }
         gate.commit().await.unwrap();
         task.await.unwrap();
+        if imap {
+            assert!(store.session(&session, ttl).await.unwrap().is_none());
+        }
     }
 }
 

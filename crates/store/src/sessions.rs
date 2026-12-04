@@ -9,6 +9,22 @@ use crate::crypto::hash_secret;
 use crate::db::{expires_in, now};
 use crate::{Result, Store};
 
+/// Deletes an account's sessions, optionally keeping the one with this token.
+pub async fn delete_account_sessions<'e>(
+    executor: impl sqlx::Executor<'e, Database = sqlx::Any>,
+    account: &AccountId,
+    keep: Option<&str>,
+) -> Result<u64> {
+    Ok(sqlx::query(
+        "DELETE FROM account_sessions WHERE account_id = $1 AND (id_hash <> $2 OR $2 IS NULL)",
+    )
+    .bind(&account.0)
+    .bind(keep.map(hash_secret))
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
 /// How long sessions last.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionTtl {
@@ -131,14 +147,7 @@ impl Store {
     ///
     /// Returns an error if the query fails.
     pub async fn delete_other_sessions(&self, account: &AccountId, keep: &str) -> Result<u64> {
-        let deleted =
-            sqlx::query("DELETE FROM account_sessions WHERE account_id = $1 AND id_hash <> $2")
-                .bind(&account.0)
-                .bind(hash_secret(keep))
-                .execute(&self.pool)
-                .await?
-                .rows_affected();
-        Ok(deleted)
+        delete_account_sessions(&self.pool, account, Some(keep)).await
     }
 
     /// The account page summary of an account.

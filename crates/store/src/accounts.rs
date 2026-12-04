@@ -7,6 +7,7 @@ use sqlx::any::AnyRow;
 
 use crate::crypto::{PASSWORD_SLOT, constant_time_eq, password_context};
 use crate::db::{now, rollback_then};
+use crate::sessions::delete_account_sessions;
 use crate::upstream::{self, UpstreamTokens};
 use crate::{Result, Store, StoreError};
 
@@ -104,15 +105,16 @@ pub struct UpsertedImapAccount {
     pub password_changed: bool,
 }
 
-/// What an IMAP account's stored password was, compared with the one about
-/// to be written. Read before the write so the insert stays one statement.
-enum ObservedPassword {
-    /// No IMAP row (missing, or an OAuth account the write will reject).
-    None,
-    /// The plaintext matches.
-    Same,
-    /// The plaintext differs, or the stored value cannot be decrypted.
-    Different,
+#[derive(PartialEq, Eq)]
+struct ImapPasswordRow {
+    id: String,
+    ciphertext: String,
+}
+
+enum ImapSessions<'a> {
+    Keep,
+    EndOnChange,
+    EndExcept(&'a str),
 }
 
 /// An OAuth account to create or update after a sign-in at its provider.
@@ -182,7 +184,7 @@ impl Store {
         imap_server: Option<&str>,
     ) -> Result<Account> {
         Ok(self
-            .write_imap_account(email, password, imap_server, false, None)
+            .write_imap_account(email, password, imap_server, ImapSessions::Keep, None)
             .await?
             .account)
     }
@@ -203,7 +205,7 @@ impl Store {
         imap_server: Option<&str>,
     ) -> Result<Account> {
         Ok(self
-            .write_imap_account(email, password, imap_server, false, Some(id))
+            .write_imap_account(email, password, imap_server, ImapSessions::Keep, Some(id))
             .await?
             .account)
     }
@@ -237,8 +239,14 @@ impl Store {
         password: &SecretString,
         imap_server: Option<&str>,
     ) -> Result<UpsertedImapAccount> {
-        self.write_imap_account(email, password, imap_server, true, None)
-            .await
+        self.write_imap_account(
+            email,
+            password,
+            imap_server,
+            ImapSessions::EndOnChange,
+            None,
+        )
+        .await
     }
 
     /// As [`Store::reconnect_imap_account`], but reports whether the password
@@ -256,148 +264,193 @@ impl Store {
         password: &SecretString,
         imap_server: Option<&str>,
     ) -> Result<UpsertedImapAccount> {
-        self.write_imap_account(email, password, imap_server, true, Some(id))
-            .await
+        self.write_imap_account(
+            email,
+            password,
+            imap_server,
+            ImapSessions::EndOnChange,
+            Some(id),
+        )
+        .await
     }
 
-    /// The shared IMAP writer. `end_sessions_on_change` deletes account-page
-    /// sessions only when the plaintext password actually changes.
+    /// Replaces the IMAP password of `id` and ends every account-page session
+    /// of that account except the one with token `keep`, in one transaction.
+    /// Connected apps keep their grants and tokens.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::reconnect_imap_account`], or if ending sessions fails.
+    pub async fn reconnect_imap_account_keeping_session(
+        &self,
+        id: &AccountId,
+        email: &str,
+        password: &SecretString,
+        imap_server: Option<&str>,
+        keep: &str,
+    ) -> Result<Account> {
+        Ok(self
+            .write_imap_account(
+                email,
+                password,
+                imap_server,
+                ImapSessions::EndExcept(keep),
+                Some(id),
+            )
+            .await?
+            .account)
+    }
+
     async fn write_imap_account(
         &self,
         email: &str,
         password: &SecretString,
         imap_server: Option<&str>,
-        end_sessions_on_change: bool,
+        sessions: ImapSessions<'_>,
         target: Option<&AccountId>,
     ) -> Result<UpsertedImapAccount> {
         const SET_PASSWORD: &str = "password_ciphertext = $3, imap_server = $4, \
             updated_at = $5, password_rejected_at = NULL";
         let email = normalize_email(email)?;
-        // Compared outside the write. The write below is the first
-        // statement of its transaction, so a concurrent writer does not
-        // turn that transaction into a snapshot conflict.
-        let observed = self
-            .observed_imap_password(&email, password, target)
+        let mut observed = self.imap_password_row(&email, target).await?;
+        let mut differs = self
+            .imap_password_differs(&email, password, observed.as_ref())
             .await?;
-        // The statement below writes the row in this store's tenant, and the
-        // address is its key, which `credentials` reads back. The data key is
-        // found, or made, before the transaction opens.
+        // Opening an old key can use another pool connection; neither that
+        // nor making a key for the new password belongs under the write lock.
         let ciphertext =
             self.sealer(self.tenant())
                 .await?
                 .seal_secret(PASSWORD_SLOT, &email, password)?;
-        let now = now();
         let new_id = uuid::Uuid::new_v4().to_string();
-        let mut tx = self.begin_write().await?;
         let sql = if target.is_some() {
             format!(
                 "UPDATE accounts SET {SET_PASSWORD} \
-                     WHERE id = $1 AND email = $2 AND tenant = $6 AND provider = 'imap' RETURNING id"
+                 WHERE id = $1 AND email = $2 AND tenant = $6 AND provider = 'imap' \
+                   AND id = $7 AND password_ciphertext = $8 RETURNING id"
             )
         } else {
             format!(
                 "INSERT INTO accounts (id, email, password_ciphertext, provider, imap_server, created_at, updated_at, tenant) \
-                     VALUES ($1, $2, $3, 'imap', $4, $5, $5, $6) \
-                     ON CONFLICT (tenant, email) DO UPDATE SET {SET_PASSWORD} \
-                     WHERE accounts.provider = 'imap' RETURNING id"
+                 VALUES ($1, $2, $3, 'imap', $4, $5, $5, $6) \
+                 ON CONFLICT (tenant, email) DO UPDATE SET {SET_PASSWORD} \
+                 WHERE accounts.provider = 'imap' AND accounts.id = $7 \
+                   AND accounts.password_ciphertext = $8 RETURNING id"
             )
         };
-        // Both statements interpolate only the constant column assignments.
-        let written = sqlx::query(sqlx::AssertSqlSafe(sql))
-            .bind(target.map_or(&new_id, |id| &id.0))
-            .bind(&email)
-            .bind(&ciphertext)
-            .bind(imap_server)
-            .bind(now)
-            .bind(self.tenant())
-            .fetch_optional(&mut *tx)
-            .await;
-        let row = match written {
-            Ok(row) => row,
-            // Includes the global email unique index on SQLite, which is not
-            // the ON CONFLICT target. Roll back before the caller continues.
-            Err(err) => return rollback_then(tx, conflict_on_unique(err)).await,
-        };
-        let Some(row) = row else {
-            let err = if let Some(id) = target
-                && sqlx::query("SELECT 1 FROM accounts WHERE id = $1 AND tenant = $2")
-                    .bind(&id.0)
-                    .bind(self.tenant())
-                    .fetch_optional(&mut *tx)
-                    .await?
-                    .is_none()
-            {
-                StoreError::AccountDeleted
-            } else {
-                StoreError::AccountConflict
+        // The write still has to match the observed row after waiting for its lock.
+        loop {
+            let mut tx = self.begin_write().await?;
+            // Both statements interpolate only the constant column assignments.
+            let written = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+                .bind(target.map_or(&new_id, |id| &id.0))
+                .bind(&email)
+                .bind(&ciphertext)
+                .bind(imap_server)
+                .bind(now())
+                .bind(self.tenant())
+                .bind(observed.as_ref().map(|row| row.id.as_str()))
+                .bind(observed.as_ref().map(|row| row.ciphertext.as_str()))
+                .fetch_optional(&mut *tx)
+                .await;
+            let row = match written {
+                Ok(row) => row,
+                // Includes SQLite's global email index, which is not the conflict target.
+                Err(err) => return rollback_then(tx, conflict_on_unique(err)).await,
             };
-            return rollback_then(tx, err).await;
-        };
-        let id: String = row.try_get("id")?;
-        // `id != new_id` means the statement updated an existing row. A
-        // fresh insert did not replace a password. When the read saw no
-        // IMAP password but the write updated a row, that row appeared in
-        // between and its password was overwritten.
-        let password_changed = match observed {
-            ObservedPassword::Same => false,
-            ObservedPassword::Different | ObservedPassword::None => id != new_id,
-        };
-        if end_sessions_on_change && password_changed {
-            sqlx::query("DELETE FROM account_sessions WHERE account_id = $1")
-                .bind(&id)
-                .execute(&mut *tx)
-                .await?;
+            let Some(row) = row else {
+                tx.rollback().await?;
+                let current = self.imap_password_row(&email, target).await?;
+                if current == observed {
+                    return Err(StoreError::AccountConflict);
+                }
+                differs = self
+                    .imap_password_differs(&email, password, current.as_ref())
+                    .await?;
+                observed = current;
+                continue;
+            };
+            let id = AccountId(row.try_get("id")?);
+            let password_changed = id.0 != new_id && differs;
+            let end_sessions_keeping = match sessions {
+                ImapSessions::Keep => None,
+                ImapSessions::EndOnChange => password_changed.then_some(None),
+                ImapSessions::EndExcept(keep) => Some(Some(keep)),
+            };
+            if let Some(keep) = end_sessions_keeping {
+                delete_account_sessions(&mut *tx, &id, keep).await?;
+            }
+            tx.commit().await?;
+            return Ok(UpsertedImapAccount {
+                account: Account {
+                    id,
+                    email,
+                    provider: Provider::Imap,
+                    imap_server: imap_server.map(str::to_owned),
+                },
+                password_changed,
+            });
         }
-        tx.commit().await?;
-        Ok(UpsertedImapAccount {
-            account: Account {
-                id: AccountId(id),
-                email,
-                provider: Provider::Imap,
-                imap_server: imap_server.map(str::to_owned),
-            },
-            password_changed,
-        })
     }
 
-    /// Compares `password` with the IMAP password stored for `email`.
-    ///
-    /// `email` is already normalized. The comparison does not stop at the
-    /// first differing byte.
-    async fn observed_imap_password(
+    /// Reads the values that the write must still match after comparison.
+    async fn imap_password_row(
+        &self,
+        email: &str,
+        target: Option<&AccountId>,
+    ) -> Result<Option<ImapPasswordRow>> {
+        let sql = if target.is_some() {
+            "SELECT id, email, provider, password_ciphertext FROM accounts WHERE id = $1 AND tenant = $2"
+        } else {
+            "SELECT id, email, provider, password_ciphertext FROM accounts WHERE email = $1 AND tenant = $2"
+        };
+        let row = sqlx::query(sql)
+            .bind(target.map_or(email, |id| id.0.as_str()))
+            .bind(self.tenant())
+            .fetch_optional(&self.pool)
+            .await?;
+        let Some(row) = row else {
+            return if target.is_some() {
+                Err(StoreError::AccountDeleted)
+            } else {
+                Ok(None)
+            };
+        };
+        if row.try_get::<&str, _>("provider")? != Provider::Imap.as_str()
+            || row.try_get::<&str, _>("email")? != email
+        {
+            return Err(StoreError::AccountConflict);
+        }
+        Ok(Some(ImapPasswordRow {
+            id: row.try_get("id")?,
+            ciphertext: row.try_get("password_ciphertext")?,
+        }))
+    }
+
+    async fn imap_password_differs(
         &self,
         email: &str,
         password: &SecretString,
-        target: Option<&AccountId>,
-    ) -> Result<ObservedPassword> {
-        let row = sqlx::query(
-            "SELECT provider, password_ciphertext FROM accounts \
-             WHERE email = $1 AND tenant = $2 AND id = COALESCE($3, id)",
-        )
-        .bind(email)
-        .bind(self.tenant())
-        .bind(target.map(|id| id.0.as_str()))
-        .fetch_optional(&self.pool)
-        .await?;
-        let Some(row) = row else {
-            return Ok(ObservedPassword::None);
+        observed: Option<&ImapPasswordRow>,
+    ) -> Result<bool> {
+        let Some(observed) = observed else {
+            return Ok(false);
         };
-        let provider: String = row.try_get("provider")?;
-        if provider != Provider::Imap.as_str() {
-            return Ok(ObservedPassword::None);
-        }
-        let stored: String = row.try_get("password_ciphertext")?;
-        // The row is in this store's tenant: the query above asks for it.
         let legacy = password_context(email);
-        let open = self.open_secret(self.tenant(), PASSWORD_SLOT, email, &legacy, &stored);
+        let open = self.open_secret(
+            self.tenant(),
+            PASSWORD_SLOT,
+            email,
+            &legacy,
+            &observed.ciphertext,
+        );
         match open.await {
-            Ok(current) if constant_time_eq(current.expose_secret(), password.expose_secret()) => {
-                Ok(ObservedPassword::Same)
-            }
-            // Only a password that can never be read is overwritten. Any
-            // other error, such as a key wrapper that does not answer, stops
-            // the write.
-            Ok(_) | Err(StoreError::Decrypt) => Ok(ObservedPassword::Different),
+            Ok(current) => Ok(!constant_time_eq(
+                current.expose_secret(),
+                password.expose_secret(),
+            )),
+            // Only a password that can never be read is overwritten on error.
+            Err(StoreError::Decrypt) => Ok(true),
             Err(err) => Err(err),
         }
     }
@@ -533,7 +586,9 @@ impl Store {
         };
         let id = AccountId(id);
         upstream::write_tokens(&sealer, &mut tx, &id, tokens).await?;
-        tx.commit().await?;
+        tx.commit()
+            .await
+            .map_err(StoreError::OAuthCommitUnconfirmed)?;
         Ok(Account {
             id,
             email,
@@ -843,7 +898,11 @@ impl Store {
             "DELETE FROM access_tokens WHERE grant_id IN (SELECT id FROM grants WHERE account_id = $1)",
             "DELETE FROM refresh_tokens WHERE grant_id IN (SELECT id FROM grants WHERE account_id = $1)",
             "DELETE FROM grants WHERE account_id = $1",
-            "DELETE FROM account_sessions WHERE account_id = $1",
+        ] {
+            sqlx::query(statement).bind(&id.0).execute(&mut *tx).await?;
+        }
+        delete_account_sessions(&mut *tx, id, None).await?;
+        for statement in [
             "DELETE FROM held_sends WHERE account_id = $1",
             "DELETE FROM uploads WHERE account_id = $1",
             "DELETE FROM webhook_deliveries WHERE account_id = $1",
