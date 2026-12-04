@@ -36,12 +36,10 @@ connector. On a Team or Enterprise plan, an owner adds it first under
 
 ## ChatGPT
 
-Create an app in developer mode, with the address and OAuth: turn on
-developer mode in *Settings → Apps → Advanced settings* (in a Business,
-Enterprise or Edu workspace, an admin may need to allow it), then choose
-*Create* under *Settings → Apps*. Sending and other write actions need
-full MCP support, which depends on your plan
-([developer mode help](https://help.openai.com/en/articles/12584461)).
+In ChatGPT on the web, open Plugins, choose +, then Add custom MCP server.
+Enter a name, paste the address under *Connection*, and choose OAuth.
+Accept the risk warning, choose *Create as a plugin*, and install it.
+See [OpenAI’s custom MCP server help](https://help.openai.com/en/articles/12584461).
 
 ## Grok
 

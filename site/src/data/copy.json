@@ -390,7 +390,7 @@
     },
     "home.works.apps[1].how": {
       "n": "H32",
-      "text": "Create an app in developer mode, with the address and OAuth."
+      "text": "In ChatGPT on the web, open Plugins, choose +, then Add custom MCP server."
     },
     "home.works.apps[2].name": {
       "n": "H33",

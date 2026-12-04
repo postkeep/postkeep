@@ -7,7 +7,7 @@
     { "name": "Claude", "group": "apps",
       "how": "Add a custom connector and paste the address: on the web, desktop or\nmobile, in *Customize → Connectors*. The Free plan allows one custom\nconnector. On a Team or Enterprise plan, an owner adds it first under\n*Organization settings → Connectors*, and each member then connects it." },
     { "name": "ChatGPT", "group": "apps",
-      "how": "Create an app in developer mode, with the address and OAuth: turn on\ndeveloper mode in *Settings → Apps → Advanced settings* (in a Business,\nEnterprise or Edu workspace, an admin may need to allow it), then choose\n*Create* under *Settings → Apps*. Sending and other write actions need\nfull MCP support, which depends on your plan\n([developer mode help](https://help.openai.com/en/articles/12584461))." },
+      "how": "In ChatGPT on the web, open Plugins, choose +, then Add custom MCP server.\nEnter a name, paste the address under *Connection*, and choose OAuth.\nAccept the risk warning, choose *Create as a plugin*, and install it.\nSee [OpenAI’s custom MCP server help](https://help.openai.com/en/articles/12584461)." },
     { "name": "Grok", "group": "apps",
       "how": "Add a custom connector with the address (remote MCP); see\n[xAI's connectors documentation](https://docs.x.ai/grok/connectors)." },
     { "name": "Cursor", "group": "apps",
