@@ -191,12 +191,11 @@ async fn sign_in_fails_without_required_scopes_or_refresh_token() {
         })))
         .mount(&server)
         .await;
-    // The grant missing a scope is revoked rather than left behind.
+    // A refusal must not revoke a grant another connection may still use.
     Mock::given(method("POST"))
         .and(path("/google-oauth/revoke"))
-        .and(body_string_contains("token=r"))
         .respond_with(ResponseTemplate::new(200))
-        .expect(1)
+        .expect(0)
         .mount(&server)
         .await;
     let client = client(&server);

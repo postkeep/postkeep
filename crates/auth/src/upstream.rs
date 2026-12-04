@@ -354,20 +354,13 @@ async fn finish_accepted(
         Ok(token) => token,
         Err(err) => return sign_in_failed(provider, &err),
     };
-    let revoke_unused = || async {
-        if let Some(refresh) = token.refresh_token.as_ref() {
-            revoke_token(client, provider, refresh).await;
-        }
-    };
+    // Revoking a Google grant on failure could break another connection
+    // using the same grant, even if this sign-in stored nothing.
     let identity = match client.identity(provider, &token).await {
         Ok(identity) => identity,
-        Err(err) => {
-            revoke_unused().await;
-            return sign_in_failed(provider, &err);
-        }
+        Err(err) => return sign_in_failed(provider, &err),
     };
     if !state.config().email_allowed(&identity.email) {
-        revoke_unused().await;
         return pages::message(
             StatusCode::FORBIDDEN,
             "This address isn't allowed",
@@ -396,7 +389,6 @@ async fn finish_accepted(
         }
         Ok(usage::Admission::Add) => store.upsert_oauth_account(&oauth, &tokens).await,
         Ok(usage::Admission::Refused(refusal)) => {
-            revoke_unused().await;
             return pages::message(
                 StatusCode::FORBIDDEN,
                 "This mailbox can't be added",
@@ -411,7 +403,6 @@ async fn finish_accepted(
     let account = match stored {
         Ok(account) => account,
         Err(StoreError::AccountConflict) => {
-            revoke_unused().await;
             return pages::message(
                 StatusCode::CONFLICT,
                 "This address is already connected another way",
@@ -422,11 +413,9 @@ async fn finish_accepted(
             );
         }
         Err(StoreError::AccountDeleted) => {
-            revoke_unused().await;
             return pages::account_deleted();
         }
         Err(err) => {
-            // Revoking a grant we cannot prove exclusive could break an existing connection.
             let commit_unconfirmed = matches!(err, StoreError::OAuthCommitUnconfirmed(_));
             tracing::error!(commit_unconfirmed, "upstream sign-in storage failed");
             return pages::server_error();
@@ -435,9 +424,6 @@ async fn finish_accepted(
     tracing::info!(%provider, account_id = %account.id, "upstream sign-in completed");
     state.notify_account_changed(&account.id);
     let Some(response) = finish_purpose(state, request.purpose, &account, headers).await else {
-        // The account's deletion committed before its session or the app's
-        // code was stored: nothing of the account is left.
-        revoke_unused().await;
         return pages::account_deleted();
     };
     response

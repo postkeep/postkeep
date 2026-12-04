@@ -182,8 +182,8 @@ sign-in with Google enabled redirect_uri=https://mail.example.com/oauth/google/c
 
 The sign-in and account pages now show **Sign in with Google**. Google's
 consent screen lets people untick permissions; postkeep refuses the
-sign-in (and revokes the grant) unless Gmail access was granted. If you set
-`POSTKEEP_ALLOWED_EMAILS`, list the Gmail addresses there too.
+sign-in unless Gmail access was granted. If you set `POSTKEEP_ALLOWED_EMAILS`,
+list the Gmail addresses there too.
 
 ## Stop the weekly re-sign-in: publish your app
 

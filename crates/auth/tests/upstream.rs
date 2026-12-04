@@ -1109,13 +1109,13 @@ async fn google_delete_says_so_when_revoke_fails() {
 }
 
 #[tokio::test]
-async fn disallowed_or_conflicting_addresses_are_refused_and_revoked() {
+async fn disallowed_or_conflicting_addresses_are_refused() {
     let server = MockServer::start().await;
     mock_google(&server, "someone@example.com").await;
     Mock::given(method("POST"))
         .and(path("/google-oauth/revoke"))
         .respond_with(ResponseTemplate::new(200))
-        .expect(2)
+        .expect(0)
         .mount(&server)
         .await;
 
@@ -1160,7 +1160,7 @@ async fn disallowed_or_conflicting_addresses_are_refused_and_revoked() {
 }
 
 #[tokio::test]
-async fn google_sign_in_does_not_revoke_on_generic_storage_errors() {
+async fn google_sign_in_does_not_revoke_on_profile_or_storage_errors() {
     const FAIL_TOKEN_WRITE: &str = "CREATE TRIGGER fail_token_write BEFORE INSERT ON upstream_tokens \
          BEGIN SELECT RAISE(ABORT, 'token write failed'); END";
     let server = MockServer::start().await;
@@ -1173,21 +1173,27 @@ async fn google_sign_in_does_not_revoke_on_generic_storage_errors() {
         .mount(&server)
         .await;
     for (stage, setup) in [
-        ("admission", "ALTER TABLE accounts RENAME TO unavailable"),
-        ("write", FAIL_TOKEN_WRITE),
-        ("reconnect", FAIL_TOKEN_WRITE),
+        (
+            "admission",
+            Some("ALTER TABLE accounts RENAME TO unavailable"),
+        ),
+        ("write", Some(FAIL_TOKEN_WRITE)),
+        ("reconnect", Some(FAIL_TOKEN_WRITE)),
         // The statement succeeds; a constraint deferred until COMMIT fails.
         (
             "commit",
-            "CREATE TABLE deferred_account (id TEXT REFERENCES accounts(id) \
+            Some(
+                "CREATE TABLE deferred_account (id TEXT REFERENCES accounts(id) \
              DEFERRABLE INITIALLY DEFERRED); \
              CREATE TRIGGER defer_constraint AFTER INSERT ON upstream_tokens \
              BEGIN INSERT INTO deferred_account VALUES ('missing'); END",
+            ),
         ),
+        ("profile", None),
     ] {
         let app = app(Some(&server), false, true, |_| {}).await;
         let subject = "g-user-1";
-        let previous = if stage == "reconnect" {
+        let previous = if matches!(stage, "reconnect" | "profile") {
             // With no usage hook, a returning mailbox takes the upsert path.
             let gmail = OAuthAccount {
                 provider: Provider::Gmail,
@@ -1213,10 +1219,22 @@ async fn google_sign_in_does_not_revoke_on_generic_storage_errors() {
             None
         };
         let (authorize, cookie) = app.start("google", None).await;
-        sqlx::raw_sql(setup)
-            .execute(app.store.pool())
-            .await
-            .unwrap();
+        let expected = if let Some(setup) = setup {
+            sqlx::raw_sql(setup)
+                .execute(app.store.pool())
+                .await
+                .unwrap();
+            StatusCode::INTERNAL_SERVER_ERROR
+        } else {
+            Mock::given(method("GET"))
+                .and(path("/gmail/gmail/v1/users/me/profile"))
+                .respond_with(ResponseTemplate::new(503))
+                .with_priority(1)
+                .expect(1)
+                .mount(&server)
+                .await;
+            StatusCode::BAD_GATEWAY
+        };
         let state = param(&authorize, "state").unwrap();
         let reply = app
             .get(
@@ -1224,7 +1242,7 @@ async fn google_sign_in_does_not_revoke_on_generic_storage_errors() {
                 Some(&cookie),
             )
             .await;
-        assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR, "{stage}");
+        assert_eq!(reply.status, expected, "{stage}");
         if stage != "admission" {
             let stored = app
                 .store
@@ -1237,27 +1255,25 @@ async fn google_sign_in_does_not_revoke_on_generic_storage_errors() {
             let stored = app.store.upstream_tokens(&id).await.unwrap().unwrap();
             assert!(
                 stored.tokens.refresh_token.expose_secret() == "g-previous",
-                "failed reconnect changed the stored refresh token"
+                "{stage}: failed sign-in changed the stored refresh token"
             );
         }
     }
     server.verify().await;
 }
 
-/// A sign-in whose account is deleted while it is saved keeps nothing, says
-/// so and revokes the new grant. A trigger stands in for the deletion: the
-/// sign-in's update of the account's row then changes nothing, as on
-/// PostgreSQL once a deletion that it waited for has committed. Google, as
-/// Microsoft offers no revocation.
+/// A sign-in whose account is deleted while it is saved says so without
+/// revoking the Google grant. A trigger stands in for the deletion: the
+/// sign-in's update of the account's row changes nothing, as on PostgreSQL
+/// once a deletion that it waited for has committed.
 #[tokio::test]
-async fn a_sign_in_whose_account_was_just_deleted_says_so_and_revokes() {
+async fn a_sign_in_whose_account_was_just_deleted_says_so() {
     let server = MockServer::start().await;
     mock_google(&server, "someone@example.com").await;
     Mock::given(method("POST"))
         .and(path("/google-oauth/revoke"))
-        .and(body_string_contains("token=g-refresh"))
         .respond_with(ResponseTemplate::new(200))
-        .expect(1)
+        .expect(0)
         .mount(&server)
         .await;
     let app = app(Some(&server), false, true, |_| {}).await;
@@ -1286,19 +1302,17 @@ async fn a_sign_in_whose_account_was_just_deleted_says_so_and_revokes() {
     server.verify().await;
 }
 
-/// A sign-in whose account is deleted once the sign-in has stored it, before
-/// the account page's session or the app's code is stored, says so, and one
-/// with Google revokes the new grant. A listener of account changes, which
-/// runs between the two, deletes the account.
+/// A sign-in whose account is deleted before a session or app code is stored
+/// says so without revoking the Google grant. A listener of account changes
+/// deletes the account after the sign-in has stored it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_sign_in_whose_account_is_deleted_before_it_finishes_says_so() {
     let server = MockServer::start().await;
     mock_google(&server, "someone@example.com").await;
     Mock::given(method("POST"))
         .and(path("/google-oauth/revoke"))
-        .and(body_string_contains("token=g-refresh"))
         .respond_with(ResponseTemplate::new(200))
-        .expect(2)
+        .expect(0)
         .mount(&server)
         .await;
     let app = app(Some(&server), false, true, |_| {}).await;
@@ -1600,9 +1614,8 @@ async fn the_usage_hook_can_refuse_a_google_mailbox() {
     mock_google(&server, "Someone@Example.com").await;
     Mock::given(method("POST"))
         .and(path("/google-oauth/revoke"))
-        .and(body_string_contains("token=g-refresh"))
         .respond_with(ResponseTemplate::new(200))
-        .expect(1)
+        .expect(0)
         .mount(&server)
         .await;
     let app = app(Some(&server), false, true, |_| {}).await;

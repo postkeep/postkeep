@@ -78,10 +78,8 @@ mailbox that its tenant doesn't have yet, whether with an app password at
 `/authorize` or on the account page, or with Microsoft or Google, the
 server passes the hook the tenant, the address and the provider as a
 `NewMailbox`. A `Refusal` stops the sign-in before anything is stored, and
-its message is shown to the person; postkeep revokes the grant it was just
-given (Google; Microsoft has no revocation endpoint for apps). Signing in
-again to a mailbox the tenant has is not checked. Without a hook there is
-no limit.
+its message is shown to the person. Signing in again to a mailbox the
+tenant has is not checked. Without a hook there is no limit.
 
 The `postkeep` server installs the same hook with `Extensions::usage_hook`.
 There it also sees every tool call as a `ToolCall`, after the tool

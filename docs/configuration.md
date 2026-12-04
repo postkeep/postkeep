@@ -225,9 +225,9 @@ server. Set it to your own address. It is checked case-insensitively:
   events already waiting.
 
 With Microsoft or Google sign-in the address is only known once the
-provider sends the user back, so the check runs then: a refused address
-gets no account, and postkeep revokes the grant it was just given (Google;
-Microsoft has no revocation endpoint for apps).
+provider sends the user back, so the check runs then. A refused sign-in
+connects nothing. postkeep leaves the Google grant alone because revoking
+it could disconnect a mailbox that already uses it.
 
 Leave it empty only for a server that is meant to be open to anyone.
 

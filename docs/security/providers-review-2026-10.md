@@ -103,12 +103,13 @@ the provider and a fixed outcome, not the callback’s error code or text.
 Error messages were already capped at 300 characters; codes are now capped
 at 100.
 
-### 8. Grants left behind by refused sign-ins (fixed)
+### 8. Grants left behind by refused sign-ins (superseded)
 
-The allow-list refusal already revoked the grant postkeep had just
-received; refusals for missing scopes or a missing mailbox didn't. Both now
-revoke it (Google; Microsoft has no revocation endpoint). Test: the
-revocation expectation in
+The review found that missing-scope and missing-mailbox refusals didn't
+try to revoke the new grant, while the allow-list refusal did. The first
+fix added revocation to those refusals. A failed sign-in now leaves the
+Google grant alone: revoking it could disconnect a mailbox that already
+uses it. The same checks still refuse sign-in. See
 `sign_in_fails_without_required_scopes_or_refresh_token`.
 
 ### 6. Subscriptions outlive deleted accounts (fixed)
@@ -196,8 +197,8 @@ code is redeemed with the PKCE verifier and the client secret.
 `gmail.modify`, `gmail.send`; not `https://mail.google.com/`, so postkeep
 can't permanently delete Gmail (the delete tool refuses `permanent` for
 Gmail instead), and not `email` or `profile`. Google's granular consent
-is checked after sign-in: without `gmail.modify` the sign-in is refused
-and the grant revoked.
+is checked in the callback: without `gmail.modify`, the sign-in is refused
+without revoking the grant.
 
 **Cross-account isolation.** MCP tools build their API client from the
 account bound to the access token; ids carry no account information and
