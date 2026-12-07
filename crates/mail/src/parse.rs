@@ -1290,6 +1290,7 @@ fn headers(message: &mail_parser::Message<'_>, raw: &[u8]) -> MessageHeaders {
         reply_to_clear: list_clear(message, raw, &HeaderName::ReplyTo, &reply_to),
         to,
         cc,
+        bcc: addresses(message.bcc()),
         reply_to,
         subject: message.subject().map(str::to_owned),
         date: message.date().and_then(to_chrono),

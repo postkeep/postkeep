@@ -215,6 +215,8 @@ pub struct MessageHeaders {
     /// Whether a mail client shows the addresses of `cc` as the `Cc`, as for
     /// [`to_clear`](Self::to_clear).
     pub cc_clear: bool,
+    /// `Bcc` addresses. Only a draft or a sent copy usually keeps this header.
+    pub bcc: Vec<EmailAddress>,
     /// `Reply-To` addresses.
     pub reply_to: Vec<EmailAddress>,
     /// Whether a mail client shows the addresses of `reply_to` as the `Reply-To`, as for

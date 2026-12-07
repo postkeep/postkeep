@@ -69,6 +69,12 @@ pub struct Reply {
     /// does not read as addresses ([`MessageHeaders::reply_to_clear`]), and for a reply to our
     /// own message when its `To` does not ([`MessageHeaders::to_clear`]).
     pub to: Vec<EmailAddress>,
+    /// More `Cc` recipients, added after those `reply_all` derives. An address already among
+    /// the reply's recipients is left out.
+    pub cc: Vec<EmailAddress>,
+    /// `Bcc` recipients. They receive the reply but are not listed in it. An address already
+    /// among the reply's recipients is left out.
+    pub bcc: Vec<EmailAddress>,
 }
 
 /// A file to include as a MIME attachment.
@@ -129,6 +135,8 @@ impl Threading {
 ///
 /// The reply goes to `reply.to` when it names recipients, otherwise to the original's
 /// `Reply-To` or sender, or to its recipients when the original is from `own_address`.
+/// `reply.cc` and `reply.bcc` are added as given, after the `Cc` that `reply.reply_all`
+/// derives, leaving out any address the reply already lists.
 ///
 /// # Errors
 ///
@@ -181,24 +189,39 @@ pub fn reply_message(
     let mut cc = Vec::new();
     if reply.reply_all {
         for addr in original.to.iter().chain(&original.cc) {
-            let duplicate = to
-                .iter()
-                .chain(&cc)
-                .any(|existing: &EmailAddress| existing.same_mailbox(&addr.address));
-            if !duplicate && !addr.same_mailbox(own_address) {
+            if !addr.same_mailbox(own_address) && !listed(addr, &[&to, &cc]) {
                 cc.push(addr.clone());
             }
+        }
+    }
+    for addr in &reply.cc {
+        if !listed(addr, &[&to, &cc]) {
+            cc.push(addr.clone());
+        }
+    }
+    let mut bcc = Vec::new();
+    for addr in &reply.bcc {
+        if !listed(addr, &[&to, &cc, &bcc]) {
+            bcc.push(addr.clone());
         }
     }
     Ok(OutgoingMessage {
         to,
         cc,
-        bcc: Vec::new(),
+        bcc,
         subject: reply_subject(original.subject.as_deref().unwrap_or_default()),
         text_body: reply.text_body.clone(),
         html_body: reply.html_body.clone(),
         attachments: reply.attachments.clone(),
     })
+}
+
+/// Whether `addr` names the same mailbox as an address in one of `lists`.
+fn listed(addr: &EmailAddress, lists: &[&[EmailAddress]]) -> bool {
+    lists
+        .iter()
+        .flat_map(|list| list.iter())
+        .any(|existing| existing.same_mailbox(&addr.address))
 }
 
 /// Prefixes `Re: ` unless the subject already starts with it.
@@ -551,6 +574,65 @@ mod tests {
             [
                 EmailAddress::new("bob@example.com"),
                 EmailAddress::new("carol@example.com"),
+            ]
+        );
+    }
+
+    #[test]
+    fn reply_adds_cc_and_bcc_without_duplicates() {
+        let options = Reply {
+            cc: vec![
+                EmailAddress::with_name("Dave", "dave@example.com"),
+                EmailAddress::new("Alice@example.com"),
+                EmailAddress::new("DAVE@example.com"),
+            ],
+            bcc: vec![
+                EmailAddress::new("erin@example.com"),
+                EmailAddress::new("dave@example.com"),
+                EmailAddress::new("ERIN@example.com"),
+            ],
+            ..Reply::default()
+        };
+        let reply = reply_message(&original(), ME, &options).unwrap();
+        assert_eq!(
+            reply.to,
+            [EmailAddress::with_name("Alice", "alice@example.com")]
+        );
+        assert_eq!(
+            reply.cc,
+            [EmailAddress::with_name("Dave", "dave@example.com")]
+        );
+        assert_eq!(reply.bcc, [EmailAddress::new("erin@example.com")]);
+        let built = build(&EmailAddress::new(ME), &reply, "id@icloud.com", None).unwrap();
+        let raw = formatted(&built);
+        assert!(raw.contains("Cc: Dave <dave@example.com>"), "{raw}");
+        assert!(!raw.contains("erin@example.com"), "{raw}");
+        assert!(
+            built
+                .envelope()
+                .to()
+                .iter()
+                .any(|addr| addr.to_string() == "erin@example.com")
+        );
+    }
+
+    #[test]
+    fn reply_all_keeps_extra_cc_after_derived_cc() {
+        let options = Reply {
+            reply_all: true,
+            cc: vec![
+                EmailAddress::new("dave@example.com"),
+                EmailAddress::new("carol@example.com"),
+            ],
+            ..Reply::default()
+        };
+        let reply = reply_message(&original(), ME, &options).unwrap();
+        assert_eq!(
+            reply.cc,
+            [
+                EmailAddress::new("bob@example.com"),
+                EmailAddress::new("carol@example.com"),
+                EmailAddress::new("dave@example.com"),
             ]
         );
     }

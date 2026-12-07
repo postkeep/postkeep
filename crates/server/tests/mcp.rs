@@ -775,8 +775,8 @@ async fn mcp_endpoint_lists_tools_and_reports_mail_errors() {
     // create_draft's refusals; a blank id is a new draft, which needs a recipient.
     for (arguments, error) in [
         (
-            json!({ "id": "imap.1", "cc": ["a@example.com"], "body": "b" }),
-            "cc, bcc and subject",
+            json!({ "id": "imap.1", "subject": "s", "body": "b" }),
+            "subject can't be set when drafting a reply",
         ),
         (
             json!({ "subject": "s", "body": "b" }),

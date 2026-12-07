@@ -35,8 +35,8 @@ pub struct Sending<'a> {
     /// The mailbox the message goes out from, one of the caller's.
     pub mailbox: &'a AccountId,
     /// The tool sending the message. A reply's recipients come from `to`,
-    /// which [`UsageHook::before_call`] sees, or from the original, which
-    /// the provider has not read yet.
+    /// `cc` and `bcc`, which [`UsageHook::before_call`] sees, or from the
+    /// original, which the provider has not read yet.
     pub tool: &'a str,
     /// For a batch, how many of its messages were confirmed sent before this one.
     /// `None` for a single send or reply.
@@ -328,7 +328,7 @@ pub trait UsageHook: Send + Sync + 'static {
     /// A batch asks once per message as `send_message`, with
     /// [`Sending::sent_before`] set. A new message without recipients, or with
     /// one that doesn't parse, fails before this runs, and so does a reply
-    /// whose `to` names one that doesn't parse. A [`Refusal`] becomes the
+    /// whose `to`, `cc` or `bcc` names one that doesn't parse. A [`Refusal`] becomes the
     /// tool's error or a batch entry, and that message isn't sent. The provider
     /// can still fail to send a message this allowed, and a reply with no `to`
     /// is refused after this when the original's sender does not read as

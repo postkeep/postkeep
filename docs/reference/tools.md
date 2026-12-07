@@ -304,6 +304,8 @@ Otherwise, `result` sums up what happened and `messages` has one entry per input
 | `attachments` | Files to attach. Give each file a name, a MIME type (e.g. application/pdf) and either base64 content, UTF-8 text, or the upload_id from upload_attachment for a file you send yourself. By default a 1 MiB call fits about 0.75 MB of file data in base64, before other arguments; base64 adds a third. Sent means the provider took the message; a recipient's server can still bounce a large or blocked file. |
 | `to` | Recipients to reply to instead of the sender (or the Reply-To addresses), as `alice@example.com` or `Alice <alice@example.com>`. Needed when `get_message` marks the sender `from_unclear`, and when the Reply-To (or, for your own message, the To) does not read as addresses, each alone or after a name. |
 | `reply_all` | Reply to all recipients instead of only the sender. Refused when the message's To or Cc does not read as addresses, each alone or after a name: name the recipients in `to` instead. |
+| `cc` | Carbon-copy recipients to add, as `alice@example.com` or `Alice <alice@example.com>`, after the ones `reply_all` adds. An address the reply already lists is left out. |
+| `bcc` | Blind carbon-copy recipients: they get the reply without being listed in it. An address the reply already lists is left out. |
 | `save_to_sent` | Save a copy in the Sent folder (default true). Ignored where the mail server saves sent mail itself (Gmail and Outlook). |
 
 The single-message send tools return `status: "sent"` with `message_id` and `sent_copy`, or, where the user confirms every send, `status: "held"` with `hold_id`, `expires_at` (RFC 3339) and `next`, and send nothing. The model passes that handle back with exactly the same arguments, only after the user has seen this exact message or reply, its recipients, whole body and each attachment by name and size, and said yes to it; a request to send it is not a yes. Keep the app's own confirmation prompt on.
@@ -314,7 +316,7 @@ Holds expire and are capped per caller and mailbox. A missing, used, expired or 
 
 | Parameter | Meaning |
 | --- | --- |
-| `id` | The message id from `search_messages`, to save the draft as a reply to it. Then `to` and `reply_all` work as in `reply_to_message`, and `cc`, `bcc` and `subject` must be empty. |
+| `id` | The message id from `search_messages`, to save the draft as a reply to it. Then `to`, `cc`, `bcc` and `reply_all` work as in `reply_to_message`, and `subject` must be empty. |
 | `reply_all` | With `id`: reply to all recipients instead of only the sender. |
 | `to` | Recipients, as `alice@example.com` or `Alice <alice@example.com>`. |
 | `cc` | Carbon-copy recipients. |
@@ -325,7 +327,7 @@ Holds expire and are capped per caller and mailbox. A missing, used, expired or 
 
 With `id`, the draft is a reply that keeps the thread: the recipients, the
 `Re:` subject and the `In-Reply-To` / `References` headers are derived from
-the original, as in `reply_to_message`. The original is not marked as
+the original, as in `reply_to_message`, and `cc` and `bcc` add to them. The original is not marked as
 answered, since nothing is sent. Without `id`, it needs at least one
 recipient, in `to`, `cc` or `bcc`. The draft keeps its `bcc` recipients, as
 a mail app's draft does, and is never sent. Outlook and Gmail with Sign in

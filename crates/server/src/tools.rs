@@ -352,7 +352,7 @@ fn next_step(
             "these messages", "them", "messages",
         ),
         (None, "reply_to_message") => (
-            "this reply as you sent it: whom it answers, as get_message shows them, and its whole body".to_owned(),
+            "this reply as you sent it: whom it answers, as get_message shows them, any Cc and Bcc it adds, and its whole body".to_owned(),
             "this reply", "it", "message",
         ),
         _ => (
@@ -829,11 +829,19 @@ fn plain_message(
     Ok((message, uploads))
 }
 
-/// A plain-text reply, to `to` when given, with its uploads to read at the send.
+/// The recipients a reply names itself, beyond those derived from the original.
+struct ReplyRecipients<'a> {
+    reply_all: bool,
+    to: &'a [String],
+    cc: &'a [String],
+    bcc: &'a [String],
+}
+
+/// A plain-text reply, to `to` when given, with any `cc` and `bcc`, and its uploads to read at
+/// the send.
 fn plain_reply(
     body: String,
-    reply_all: bool,
-    to: &[String],
+    recipients: &ReplyRecipients<'_>,
     files: Vec<NewAttachment>,
 ) -> Result<(Reply, Uploads), ToolError> {
     let (attachments, uploads) = split(files);
@@ -841,8 +849,10 @@ fn plain_reply(
         text_body: body,
         html_body: None,
         attachments,
-        reply_all,
-        to: parse_addresses("to", to)?,
+        reply_all: recipients.reply_all,
+        to: parse_addresses("to", recipients.to)?,
+        cc: parse_addresses("cc", recipients.cc)?,
+        bcc: parse_addresses("bcc", recipients.bcc)?,
     };
     Ok((reply, uploads))
 }
@@ -1433,8 +1443,8 @@ pub struct NewMessage {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CreateDraftParams {
-    /// The message id from `search_messages`, to save the draft as a reply to it. Then `to` and
-    /// `reply_all` work as in `reply_to_message`, and `cc`, `bcc` and `subject` must be empty.
+    /// The message id from `search_messages`, to save the draft as a reply to it. Then `to`,
+    /// `cc`, `bcc` and `reply_all` work as in `reply_to_message`, and `subject` must be empty.
     #[serde(default)]
     pub id: Option<String>,
     /// With `id`: reply to all recipients instead of only the sender.
@@ -1503,6 +1513,14 @@ pub struct ReplyParams {
     /// instead.
     #[serde(default)]
     pub reply_all: bool,
+    /// Carbon-copy recipients to add, as `alice@example.com` or `Alice <alice@example.com>`,
+    /// after the ones `reply_all` adds. An address the reply already lists is left out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cc: Vec<String>,
+    /// Blind carbon-copy recipients: they get the reply without being listed in it. An address
+    /// the reply already lists is left out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bcc: Vec<String>,
     #[doc = save_to_sent_doc!()]
     #[serde(default)]
     pub save_to_sent: Option<bool>,
@@ -1909,6 +1927,10 @@ pub struct MessageOutput {
     pub to: Vec<String>,
     /// Carbon-copy recipients.
     pub cc: Vec<String>,
+    /// Blind carbon-copy recipients, present when the message keeps them, as a draft or a sent
+    /// copy usually does.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bcc: Vec<String>,
     /// Reply-To addresses.
     pub reply_to: Vec<String>,
     /// Subject.
@@ -3174,6 +3196,7 @@ impl MailTools {
             from_unclear,
             to: list(&headers.to),
             cc: list(&headers.cc),
+            bcc: list(&headers.bcc),
             reply_to: list(&headers.reply_to),
             subject: headers.subject.as_deref().map(visible),
             date: headers.date.map(|date| date.to_rfc3339()),
@@ -3456,8 +3479,9 @@ impl MailTools {
         title = "Reply to message",
         description = format!("Reply to a message by id, with up to {MAX_ATTACHMENTS} attachments, keeping the thread (Re: subject, In-Reply-To and References). \
                        Marks the original as answered where the provider supports it. A reply to a message that \
-                       get_message marks from_unclear needs its recipients in the to parameter. Confirm the \
-                       recipients (when to is given) and the content with the user first. Where the user confirms every send, \
+                       get_message marks from_unclear needs its recipients in the to parameter. Add Cc or Bcc \
+                       recipients with cc and bcc. Confirm the \
+                       recipients (when to, cc or bcc is given) and the content with the user first. Where the user confirms every send, \
                        this answers status held and sends nothing: call again with the same arguments and its hold_id \
                        only after the user has seen this exact reply and said yes to it; {NOT_A_YES}."),
         annotations(
@@ -3485,12 +3509,14 @@ impl MailTools {
             ttl,
             SendOutput::held,
             async |params| {
-                let (mut reply, uploads) = plain_reply(
-                    params.body,
-                    params.reply_all,
-                    &params.to,
-                    params.attachments,
-                )?;
+                let recipients = ReplyRecipients {
+                    reply_all: params.reply_all,
+                    to: &params.to,
+                    cc: &params.cc,
+                    bcc: &params.bcc,
+                };
+                let (mut reply, uploads) =
+                    plain_reply(params.body, &recipients, params.attachments)?;
                 let options = send_options(params.save_to_sent);
                 let selector = selector!(params);
                 Ok((None, HoldQuestions::Call, async move {
@@ -3540,7 +3566,7 @@ impl MailTools {
         description = format!("Save a new draft message with up to {MAX_ATTACHMENTS} attachments to the Drafts folder without sending it. Needs at least one \
                        recipient, in to, cc or bcc. To draft a reply that keeps the thread (Re: subject, \
                        In-Reply-To and References), pass the id of the message; the recipients are then derived \
-                       as in reply_to_message. Returns the draft's id for immediate get_message readback \
+                       as in reply_to_message, with any cc and bcc added. Returns the draft's id for immediate get_message readback \
                        when the provider reports one; otherwise call search_messages on the returned folder."),
         annotations(
             read_only_hint = false,
@@ -3561,17 +3587,19 @@ impl MailTools {
         let bucket = self.context.bucket.as_deref();
         async {
             let saved = if let Some(id) = params.id.filter(|id| !id.trim().is_empty()) {
-                if !params.cc.is_empty() || !params.bcc.is_empty() || !params.subject.is_empty() {
+                if !params.subject.is_empty() {
                     return Err(invalid_input(
-                        "cc, bcc and subject can't be set when drafting a reply",
+                        "subject can't be set when drafting a reply: it is the original's, with Re:",
                     ));
                 }
-                let (mut reply, uploads) = plain_reply(
-                    params.body,
-                    params.reply_all,
-                    &params.to,
-                    params.attachments,
-                )?;
+                let recipients = ReplyRecipients {
+                    reply_all: params.reply_all,
+                    to: &params.to,
+                    cc: &params.cc,
+                    bcc: &params.bcc,
+                };
+                let (mut reply, uploads) =
+                    plain_reply(params.body, &recipients, params.attachments)?;
                 let selector = Selector {
                     id: Some(id),
                     ..Selector::default()
@@ -6338,7 +6366,10 @@ mod tests {
     fn confirming_a_send_always_requires_a_yes_to_the_exact_message() {
         for (tool, shown) in [
             (MailTools::send_message_tool_attr(), "with its recipients"),
-            (MailTools::reply_to_message_tool_attr(), "whom it answers"),
+            (
+                MailTools::reply_to_message_tool_attr(),
+                "any Cc and Bcc it adds",
+            ),
         ] {
             assert!(tool.description.as_deref().unwrap().contains(NOT_A_YES));
             let description = &tool.input_schema["properties"]["hold_id"]["description"];
