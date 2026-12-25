@@ -88,8 +88,9 @@ git push origin vX.Y.Z
 The tag is signed and annotated, so a maintainer's Git must be set up to
 sign tags. The tag must be strict semver with no build metadata.
 
-- `v1.2.3` is a final release. The image is tagged `1.2.3`, `1.2`, `1`,
-  and `latest`. `postkeep --version` prints `postkeep 1.2.3`.
+- `v1.2.3` is a final release. The image is tagged `1.2.3`, `1.2` and
+  `1`. On this maintenance branch `latest` stays where it is, since it
+  comes from `main`. `postkeep --version` prints `postkeep 1.2.3`.
 - `v1.2.3-rc.1` is a pre-release. The image is tagged `1.2.3-rc.1` only.
   `latest`, `1.2`, and `1` stay where they are.
   `postkeep --version` prints `postkeep 1.2.3-rc.1`.
@@ -132,8 +133,9 @@ pre-release all contain a dot, and the hash does not. A floating major
 tag is a decimal integer, so an all-digit hash is not published as a tag;
 that commit moves only `latest` and `main`.
 The binary reports the `Cargo.toml` version, so `latest` from `main` is
-not a release version. A final `vX.Y.Z` tag moves `latest` again, along
-with `X.Y.Z`, `X.Y` and `X`. A pre-release never moves `latest`.
+not a release version. A final `vX.Y.Z` tag on this maintenance
+branch moves `X.Y.Z`, `X.Y` and `X`, but not `latest`. A pre-release never
+moves `latest`.
 
 If the publish fails for a build input change on `main` and
 the next merge changes none, `latest` stays on the previous image. Retry the
@@ -141,8 +143,8 @@ failed job rather than wait, but never a job of an older `main` workflow run
 after a newer workflow run has published: that moves `latest` and `main` back.
 A failed release workflow may be retried: always for a pre-release, which sets
 only its own tag, and for a final release unless a newer final release has
-been published since, because the retry would move `latest` back, and `X.Y`
-and `X` when the newer release shares them.
+been published since, because the retry would move `X.Y` and `X` back when
+the newer release shares them.
 
 A retry uses the old commit's files, not a later fix. Merge a fix to a
 workflow or `.github/ci/` to publish it through that change's own run;
