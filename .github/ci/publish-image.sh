@@ -8,8 +8,8 @@
 # hex chars are all digits gets no hash tag, only latest and main. The
 # binary keeps the Cargo.toml version. Tags already published as sha-<hash>
 # are not removed.
-# A strict vX.Y.Z tag publishes X.Y.Z, X.Y, X and latest, and the binary
-# reports that version.
+# A strict vX.Y.Z tag publishes X.Y.Z, X.Y and X, and the binary reports
+# that version. On this maintenance branch it leaves latest to main.
 # A strict pre-release (vX.Y.Z-prerelease) publishes only that version and
 # does not move latest. Any other tag fails the job.
 # Nothing is pushed if the amd64 smoke test fails.

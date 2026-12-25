@@ -13,7 +13,8 @@
 #
 #   stamp-workspace-version.sh --plan-tag vX.Y.Z
 #     line 1: version without the leading v
-#     line 2: Docker tags. A final release is "X.Y.Z X.Y X latest".
+#     line 2: Docker tags. A final release is "X.Y.Z X.Y X";
+#             on this maintenance branch it leaves latest to main.
 #             A pre-release is only "X.Y.Z-prerelease".
 #   stamp-workspace-version.sh --plan-branch <8-hex-chars>
 #     line 1: empty (the binary keeps the Cargo.toml version)
@@ -63,7 +64,7 @@ plan_tag() {
     major=${ver%%.*}
     rest=${ver#*.}
     minor=${rest%%.*}
-    printf '%s\n' "$ver ${major}.${minor} $major latest"
+    printf '%s\n' "$ver ${major}.${minor} $major"
   else
     printf '%s\n' "$ver"
   fi
@@ -213,9 +214,9 @@ self_test() {
     fi
   }
 
-  check_tag v1.2.3 1.2.3 "1.2.3 1.2 1 latest"
-  check_tag v0.3.3 0.3.3 "0.3.3 0.3 0 latest"
-  check_tag v10.20.30 10.20.30 "10.20.30 10.20 10 latest"
+  check_tag v1.2.3 1.2.3 "1.2.3 1.2 1"
+  check_tag v0.3.3 0.3.3 "0.3.3 0.3 0"
+  check_tag v10.20.30 10.20.30 "10.20.30 10.20 10"
   check_tag v0.3.3-rc.1 0.3.3-rc.1 "0.3.3-rc.1"
   check_tag v1.2.3-alpha 1.2.3-alpha "1.2.3-alpha"
   check_tag v1.2.3-alpha.1 1.2.3-alpha.1 "1.2.3-alpha.1"
