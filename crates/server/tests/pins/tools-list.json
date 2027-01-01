@@ -156,7 +156,7 @@
       {
         "name": "create_draft",
         "title": "Create draft",
-        "description": "Save a new draft message with up to 1000 attachments to the Drafts folder without sending it. Needs at least one recipient, in to, cc or bcc. To draft a reply that keeps the thread (Re: subject, In-Reply-To and References), pass the id of the message; the recipients are then derived as in reply_to_message. Returns the draft's id for immediate get_message readback when the provider reports one; otherwise call search_messages on the returned folder.",
+        "description": "Save a new draft message with up to 1000 attachments to the Drafts folder without sending it. Needs at least one recipient, in to, cc or bcc. To draft a reply that keeps the thread (Re: subject, In-Reply-To and References), pass the id of the message; the recipients are then derived as in reply_to_message, with any cc and bcc added. Returns the draft's id for immediate get_message readback when the provider reports one; otherwise call search_messages on the returned folder.",
         "inputSchema": {
           "$defs": {
             "NewAttachmentWire": {
@@ -235,7 +235,7 @@
             },
             "id": {
               "default": null,
-              "description": "The message id from `search_messages`, to save the draft as a reply to it. Then `to` and\n`reply_all` work as in `reply_to_message`, and `cc`, `bcc` and `subject` must be empty.",
+              "description": "The message id from `search_messages`, to save the draft as a reply to it. Then `to`,\n`cc`, `bcc` and `reply_all` work as in `reply_to_message`, and `subject` must be empty.",
               "type": [
                 "string",
                 "null"
@@ -1033,6 +1033,13 @@
               "description": "Attachments (content is not returned).",
               "items": {
                 "$ref": "#/$defs/AttachmentInfo"
+              },
+              "type": "array"
+            },
+            "bcc": {
+              "description": "Blind carbon-copy recipients, present when the message keeps them, as a draft or a sent\ncopy usually does.",
+              "items": {
+                "type": "string"
               },
               "type": "array"
             },
@@ -1840,7 +1847,7 @@
       {
         "name": "reply_to_message",
         "title": "Reply to message",
-        "description": "Reply to a message by id, with up to 1000 attachments, keeping the thread (Re: subject, In-Reply-To and References). Marks the original as answered where the provider supports it. A reply to a message that get_message marks from_unclear needs its recipients in the to parameter. Confirm the recipients (when to is given) and the content with the user first. Where the user confirms every send, this answers status held and sends nothing: call again with the same arguments and its hold_id only after the user has seen this exact reply and said yes to it; a request to send it is not a yes.",
+        "description": "Reply to a message by id, with up to 1000 attachments, keeping the thread (Re: subject, In-Reply-To and References). Marks the original as answered where the provider supports it. A reply to a message that get_message marks from_unclear needs its recipients in the to parameter. Add Cc or Bcc recipients with cc and bcc. Confirm the recipients (when to, cc or bcc is given) and the content with the user first. Where the user confirms every send, this answers status held and sends nothing: call again with the same arguments and its hold_id only after the user has seen this exact reply and said yes to it; a request to send it is not a yes.",
         "inputSchema": {
           "$defs": {
             "NewAttachmentWire": {
@@ -1896,9 +1903,23 @@
               "maxItems": 1000,
               "type": "array"
             },
+            "bcc": {
+              "description": "Blind carbon-copy recipients: they get the reply without being listed in it. An address\nthe reply already lists is left out.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "body": {
               "description": "Plain-text reply body. The original is not quoted automatically.",
               "type": "string"
+            },
+            "cc": {
+              "description": "Carbon-copy recipients to add, as `alice@example.com` or `Alice <alice@example.com>`,\nafter the ones `reply_all` adds. An address the reply already lists is left out.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
             },
             "folder": {
               "default": null,

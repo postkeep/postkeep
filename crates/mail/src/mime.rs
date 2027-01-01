@@ -172,6 +172,10 @@ mod tests {
         let parsed = parse_message(&composed.raw, MessageFlags::default()).unwrap();
         assert_eq!(parsed.headers.subject.as_deref(), Some("Hello"));
         assert_eq!(
+            parsed.headers.bcc,
+            [EmailAddress::new("hidden@example.com")]
+        );
+        assert_eq!(
             parsed.headers.message_id.as_deref(),
             Some(composed.message_id.as_str())
         );
