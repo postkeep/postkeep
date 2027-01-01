@@ -992,6 +992,19 @@ async fn outlook_guards_localized_trash_by_path_and_id_without_relisting() {
         fn holds<'a>(&'a self, call: postkeep_auth::ToolCall<'a>) -> postkeep_auth::HoldFuture<'a> {
             Box::pin(std::future::ready(call.name == "move_message"))
         }
+
+        // Keeps the one mail of a single move out of the trash and spam.
+        fn before_trash<'a>(
+            &'a self,
+            call: postkeep_auth::ToolCall<'a>,
+        ) -> postkeep_auth::CheckFuture<'a> {
+            let verdict = if call.arguments.unwrap()["id"].is_null() {
+                Ok(())
+            } else {
+                Err(postkeep_auth::Refusal::new("No deleting."))
+            };
+            Box::pin(std::future::ready(verdict))
+        }
     }
 
     let mut h = harness().await;
@@ -1067,6 +1080,80 @@ async fn outlook_guards_localized_trash_by_path_and_id_without_relisting() {
         }
         assert_eq!(request_count(&h.server, tree_path).await, tree_before + 1);
         assert_eq!(request_count(&h.server, trash_path).await, trash_before + 1);
+    }
+
+    // Single moves, which the hook keeps out of the trash and spam.
+    h.server.verify().await;
+    let id = postkeep::mailbox::id::provider_id(postkeep::mailbox::id::GRAPH_PREFIX, "m1");
+    let folder = |id: &str, name: &str, children: usize| json!({ "id": id, "displayName": name, "childFolderCount": children });
+    let no = Some("No deleting.");
+    let in_doubt = "No deleting. This mailbox doesn't show which of its folders are the trash \
+                    and spam, so mail can be moved only to the inbox or the archive.";
+    let listed: &[(&str, Option<&str>)] = &[
+        ("Corbeille", no),
+        ("trash-id", no),
+        ("Corbeille/2026", no),
+        ("old-id", no),
+        ("Indésirables", no),
+        ("spam-id", no),
+        ("Moved", no),
+        ("Projects", None),
+    ];
+    let unlisted: &[(&str, Option<&str>)] = &[("Projects", Some(in_doubt))];
+    for (missing, moves) in [("", listed), ("trash-id", unlisted), ("spam-id", unlisted)] {
+        h.server.reset().await;
+        // One is listed twice: it went into the trash between the two requests.
+        let mut folders = vec![
+            folder("moved-id", "Moved", 0),
+            folder("trash-id", "Corbeille", 1),
+            folder("spam-id", "Indésirables", 0),
+            folder("projects-id", "Projects", 0),
+        ];
+        folders.retain(|folder| folder["id"] != missing);
+        let children = [folder("old-id", "2026", 0), folder("moved-id", "Moved", 0)];
+        for (at, body) in [
+            ("", json!({ "value": folders })),
+            ("/trash-id/childFolders", json!({ "value": children })),
+            ("/deleteditems", json!({ "id": "trash-id" })),
+            ("/junkemail", json!({ "id": "spam-id" })),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(format!("{tree_path}{at}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .mount(&h.server)
+                .await;
+        }
+        for (destination, refusal) in moves {
+            let tree_before = request_count(&h.server, tree_path).await;
+            let before = request_count(&h.server, "/graph/v1.0/$batch").await;
+            let args = json!({ "id": id, "destination": destination });
+            if let Some(refusal) = refusal {
+                let error = h.call_err(&token, "move_message", args).await;
+                assert_eq!(error, *refusal, "{destination}");
+                assert_eq!(request_count(&h.server, "/graph/v1.0/$batch").await, before);
+            } else {
+                graph_reads(
+                    &h.server,
+                    &[(0, "m1", Some(graph_state("m1", "inbox-id", true)))],
+                )
+                .await;
+                let to = json!({ "destinationId": "projects-id" });
+                let done = json!({ "id": "0", "status": 201, "body": { "id": "m1" } });
+                let change = graph_change(0, "m1", "POST", &to);
+                graph_batch(&h.server, vec![change], vec![done]).await;
+                let moved = h.call_ok(&token, "move_message", args).await;
+                assert_eq!(moved["counts"]["changed"], 1);
+            }
+            assert_eq!(request_count(&h.server, tree_path).await, tree_before + 1);
+        }
+    }
+    // Their usual names need no request.
+    for destination in ["Trash", "Spam"] {
+        let before = h.server.received_requests().await.unwrap().len();
+        let args = json!({ "id": id, "destination": destination });
+        let error = h.call_err(&token, "move_message", args).await;
+        assert_eq!(error, "No deleting.");
+        assert_eq!(h.server.received_requests().await.unwrap().len(), before);
     }
 }
 
@@ -4319,7 +4406,8 @@ async fn gmail_accounts_work_through_the_gmail_api() {
     // A delayed 401 must not start either a token exchange or another modify.
     {
         use postkeep::mailbox::{
-            Change, IdsFrom, Mailbox, Mode, SEARCH_TIME_EXHAUSTED, Selected, Selector, Status,
+            Change, IdsFrom, Mailbox, MailboxError, Mode, SEARCH_TIME_EXHAUSTED, Selected,
+            Selector, Status, TrashGuard,
         };
         use postkeep_upstream::{ApiClient, TokenManager, UpstreamProvider};
         let account = harness
@@ -4334,6 +4422,30 @@ async fn gmail_accounts_work_through_the_gmail_api() {
             UpstreamProvider::Google,
         );
         let mailbox = Mailbox::gmail(api, "person@example.com".to_owned());
+        // A guarded move to the trash or spam is refused without a request.
+        let refusal = postkeep_auth::Refusal::new("No deleting.");
+        let ids = [Selector {
+            id: Some("gmail.18c1".to_owned()),
+            ..Selector::default()
+        }];
+        let before = server.received_requests().await.unwrap().len();
+        for (name, guard) in [
+            ("Trash", TrashGuard::Bulk),
+            ("Trash", TrashGuard::Keep(refusal.clone())),
+            ("Spam", TrashGuard::Keep(refusal)),
+        ] {
+            let keeps = matches!(guard, TrashGuard::Keep(_));
+            let name = name.to_owned();
+            let change = Change::Move { name, guard };
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let error = mailbox
+                .apply(&ids, IdsFrom::Selection, &change, Mode::Act, deadline)
+                .await
+                .unwrap_err();
+            let refused = matches!(error, MailboxError::Refused(_));
+            assert_eq!(refused, keeps, "{change:?}: {error}");
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), before);
         // A kept selection needs a complete extra listing before it can move anything.
         {
             let listing = || {
@@ -4364,7 +4476,7 @@ async fn gmail_accounts_work_through_the_gmail_api() {
                     },
                     &Change::Move {
                         name: "Receipts".to_owned(),
-                        refuse_trash: false,
+                        guard: TrashGuard::Off,
                     },
                     2,
                     std::time::Instant::now() + Duration::from_secs(2),

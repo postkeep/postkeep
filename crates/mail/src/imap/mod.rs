@@ -12,7 +12,7 @@ use secrecy::ExposeSecret;
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
-pub use folders::{Folder, SpecialUse, same_folder};
+pub use folders::{Fate, Folder, SpecialUse, same_folder};
 pub use messages::{
     Changed, Check, DeleteMode, InFlight, Progress, already_in_trash, check_permanent_delete,
 };
@@ -610,7 +610,7 @@ impl ImapSession {
         }
         Err(Error::Unsupported(match mode {
             DeleteMode::Trash => {
-                "MOVE (UID MOVE) or UIDPLUS (UID EXPUNGE), required to trash only the confirmed messages"
+                "MOVE (UID MOVE) or UIDPLUS (UID EXPUNGE), required to remove only the chosen messages from the folder"
             }
             DeleteMode::Permanent => {
                 "UIDPLUS (UID EXPUNGE), required to permanently delete only the confirmed message"

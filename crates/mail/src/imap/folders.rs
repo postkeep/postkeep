@@ -17,6 +17,8 @@ pub struct Folder {
     /// from a conventional name such as "Junk" when the server advertises
     /// no folder with that role.
     pub special_use: Option<SpecialUse>,
+    /// Every role the server advertised, never one inferred from a name.
+    pub marked: Vec<SpecialUse>,
     /// Whether the folder can hold messages.
     pub selectable: bool,
 }
@@ -25,15 +27,76 @@ impl Folder {
     fn from_name(name: &Name) -> Self {
         let raw = name.name();
         let attributes = name.attributes();
+        let marked: Vec<_> = attributes
+            .iter()
+            .filter_map(SpecialUse::from_attribute)
+            .collect();
         Self {
             name: utf7::decode(raw).unwrap_or_else(|| raw.to_owned()),
             delimiter: name.delimiter().map(str::to_owned),
-            special_use: attributes.iter().find_map(SpecialUse::from_attribute),
+            special_use: marked.first().copied(),
+            marked,
             selectable: !attributes
                 .iter()
                 .any(|attr| matches!(attr, NameAttribute::NoSelect)),
         }
     }
+
+    /// What becomes of mail moved to this folder, one of `folders`, which are
+    /// all of the account's.
+    ///
+    /// A conventional name is enough to call the mail lost. Only the server's
+    /// marks show that it is kept: anyone can create a folder called "Trash".
+    #[must_use]
+    pub fn fate(&self, folders: &[Self], configured_trash: Option<&str>) -> Fate {
+        let trash = SpecialUse::Trash.resolve_in(folders, configured_trash);
+        let is_trash = |name: &str| trash.is_some_and(|trash| same_folder(name, trash));
+        if self.special_use == Some(SpecialUse::Trash) || is_trash(&self.name) {
+            return Fate::Trash;
+        }
+        let delimiter = self.delimiter.as_deref().filter(|text| !text.is_empty());
+        // The folder itself, then each folder it is inside.
+        let mut path = Some(self.name.as_str());
+        while let Some(name) = path {
+            let parent = delimiter.and_then(|delimiter| name.rsplit_once(delimiter));
+            let has_lost_role = folders.iter().any(|folder| {
+                let mut roles = folder.special_use.iter().chain(&folder.marked);
+                roles.any(|role| matches!(role, SpecialUse::Trash | SpecialUse::Junk))
+                    && same_folder(&folder.name, name)
+            });
+            let own_name = parent.map_or(name, |(_, own_name)| own_name);
+            if has_lost_role || is_trash(name) || is_lost_name(own_name) {
+                return Fate::Lost;
+            }
+            path = parent.map(|(parent, _)| parent);
+        }
+        if same_folder(&self.name, "INBOX")
+            || matches!(
+                self.special_use,
+                Some(SpecialUse::Archive | SpecialUse::All)
+            )
+            || shows_trash_and_spam(folders)
+        {
+            Fate::Kept
+        } else {
+            Fate::Unknown
+        }
+    }
+}
+
+/// What becomes of mail moved to a folder, as far as its mailbox shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fate {
+    /// The folder is the mailbox's trash.
+    Trash,
+    /// Mail there can be emptied too: the folder is spam, has a conventional
+    /// name for trash or spam, or is inside such a folder or the trash.
+    Lost,
+    /// The mailbox doesn't show which folders are its trash and spam, so this
+    /// can be one.
+    Unknown,
+    /// The mail stays.
+    Kept,
 }
 
 /// Special folder roles from RFC 6154.
@@ -155,6 +218,28 @@ fn infer_roles(folders: &mut [Folder]) {
     }
 }
 
+/// Whether `name`, without its parents, is a conventional one for trash or spam.
+fn is_lost_name(name: &str) -> bool {
+    [SpecialUse::Trash, SpecialUse::Junk]
+        .iter()
+        .flat_map(|role| role.fallback_names())
+        .any(|known| name.eq_ignore_ascii_case(known))
+}
+
+/// Whether the server marks both the trash and the spam among the folders that
+/// can hold mail. iCloud marks only its trash; its spam folder is "Junk".
+fn shows_trash_and_spam(folders: &[Folder]) -> bool {
+    let mut usable = folders.iter().filter(|folder| folder.selectable);
+    let marks_spam = usable
+        .clone()
+        .any(|folder| folder.marked.contains(&SpecialUse::Junk));
+    let has_junk = usable.clone().any(|folder| folder.name == "Junk");
+    usable.any(|folder| {
+        folder.marked.contains(&SpecialUse::Trash)
+            && (marks_spam || has_junk && folder.name == "Deleted Messages")
+    })
+}
+
 /// Creates a folder named `name`.
 pub(super) async fn create(conn: &mut Conn, name: &str, phase: &mut WritePhase) -> Result<()> {
     if name.trim().is_empty() {
@@ -218,7 +303,24 @@ mod tests {
             name: name.to_owned(),
             delimiter: Some("/".to_owned()),
             special_use,
+            marked: special_use.into_iter().collect(),
             selectable: true,
+        }
+    }
+
+    /// Checks the fate of a move to each folder of a mailbox, given with the
+    /// server's marks for it.
+    fn assert_fates(configured: Option<&str>, expected: &[(&str, &[SpecialUse], Fate)]) {
+        let mut folders: Vec<_> = expected
+            .iter()
+            .map(|(name, marks, _)| Folder {
+                marked: marks.to_vec(),
+                ..folder(name, marks.first().copied())
+            })
+            .collect();
+        infer_roles(&mut folders);
+        for (folder, (name, _, fate)) in folders.iter().zip(expected) {
+            assert_eq!(folder.fate(&folders, configured), *fate, "{name}");
         }
     }
 
@@ -310,5 +412,92 @@ mod tests {
         let mut trash = folder("Trash", Some(SpecialUse::Trash));
         trash.selectable = false;
         assert_eq!(pick(&[trash], SpecialUse::Trash), None);
+    }
+
+    #[test]
+    fn only_marks_show_that_moved_mail_is_kept() {
+        use Fate::{Kept, Lost, Trash, Unknown};
+        const TRASH: &[SpecialUse] = &[SpecialUse::Trash];
+        const JUNK: &[SpecialUse] = &[SpecialUse::Junk];
+        const NONE: &[SpecialUse] = &[];
+        assert_fates(
+            Some("Old mail"),
+            &[
+                ("INBOX", NONE, Kept),
+                ("Papierkorb", TRASH, Trash),
+                ("Papierkorb/2026", NONE, Lost),
+                ("Old mail", NONE, Trash),
+                ("Old mail/2026", NONE, Lost),
+                ("Old mailbox", NONE, Kept),
+                ("Werbung", JUNK, Lost),
+                ("Werbung/2026/May", NONE, Lost),
+                ("Projects", NONE, Kept),
+                ("Projects/SPAM", NONE, Lost),
+                ("Archive", NONE, Kept),
+                ("Trash", NONE, Lost),
+                ("Ablage", &[SpecialUse::Archive, SpecialUse::Trash], Lost),
+                ("Ablage/2026", NONE, Lost),
+                ("Alles", &[SpecialUse::All, SpecialUse::Junk], Lost),
+            ],
+        );
+        // Nothing is marked, or only the trash is.
+        let unmarked = [
+            ("INBOX", NONE, Kept),
+            ("Archive", NONE, Kept),
+            ("Trash", NONE, Trash),
+            ("Spam", NONE, Lost),
+            ("Papierkorb", NONE, Unknown),
+        ];
+        assert_fates(None, &unmarked);
+        assert_fates(
+            None,
+            &[
+                ("Papierkorb", TRASH, Trash),
+                ("Spam", NONE, Lost),
+                ("All", &[SpecialUse::All], Kept),
+                ("Projects", NONE, Unknown),
+            ],
+        );
+        // Only the spam is marked, so a folder named "Trash" proves nothing.
+        let spam_only = [
+            ("Werbung", JUNK, Lost),
+            ("Trash", NONE, Trash),
+            ("Papierkorb", NONE, Unknown),
+        ];
+        assert_fates(None, &spam_only);
+        let icloud = [
+            ("Deleted Messages", TRASH, Trash),
+            ("Projects", NONE, Kept),
+            ("Trash", NONE, Lost),
+            ("Junk", NONE, Lost),
+        ];
+        assert_fates(None, &icloud);
+        let without_junk = [icloud[0], ("Projects", NONE, Unknown)];
+        assert_fates(None, &without_junk);
+        assert_fates(
+            None,
+            &[
+                ("Papierkorb", &[SpecialUse::Trash, SpecialUse::Junk], Trash),
+                ("Projects", NONE, Kept),
+            ],
+        );
+    }
+
+    #[test]
+    fn a_mark_on_a_folder_that_holds_no_mail_shows_nothing() {
+        let mut folders = [
+            folder("Papierkorb", Some(SpecialUse::Trash)),
+            folder("Werbung", Some(SpecialUse::Junk)),
+            folder("Projects", None),
+        ];
+        assert_eq!(folders[2].fate(&folders, None), Fate::Kept);
+        folders[1].selectable = false;
+        assert_eq!(folders[2].fate(&folders, None), Fate::Unknown);
+        folders[1].selectable = true;
+        folders[0].selectable = false;
+        assert_eq!(folders[2].fate(&folders, None), Fate::Unknown);
+        // A server can report an empty delimiter.
+        folders[2].delimiter = Some(String::new());
+        assert_eq!(folders[2].fate(&folders, None), Fate::Unknown);
     }
 }

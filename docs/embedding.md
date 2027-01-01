@@ -110,7 +110,7 @@ are the builder's alone):
 | `continuation_hook` | `AuthState::start_upstream_sign_in` fails | Microsoft or Google sign-ins that your page starts to add a mailbox to a tenant |
 | `invalid_request_page` | The server's own "This link can't be used" page, and its own pages at `/oauth/{provider}/callback` | Your own error page for a request `/authorize` refuses (no or unknown client, a redirect address that is not registered or allowed, an invalid request it cannot send back to a web app); a request that goes back to the app, and the server's `500`, `429` and `403` pages, stay the server's. With `callback_page`, your own pages for a Microsoft or Google sign-in that the callback does not finish, for its other pages and for the request limit's `429` there, from the server's status, title and text; a finished sign-in stays the server's |
 | `tool_extension` | No extra tools, skills or checks | Tools and skills for the callers you pick (`tools`, `skills`), a pure caller-specific check that removes a server tool from the list and refuses its calls (`hides_tool`; hidden names cannot be reused by extensions), static mailbox capabilities from the live deployment (`ExtensionCall::mailbox_capabilities`), instructions, the website and icons `initialize` reports (`server_info`), a `check` before dispatching a visible tool, after resolving the caller’s selection (hidden or unknown tool names bypass checks and usage hooks), and the `message` of the webhook tools when the mail server rejected a mailbox's password (`password_rejected`; the default sends the person to the account page, which an embedding that turns it off should replace, and `Store::password_rejected_at` tells its own pages), and what the webhook tools say about a webhook that is missing, can't be read or has no usable URL, and about filter rules that can't be read or compiled (`webhook_problem`; the defaults name the account page and, for rules that can't be decrypted, the operator's previous master key) |
-| `usage_hook` | No limits | Holding sends for the user's yes, limits on new mailboxes per tenant, tool calls, sends, outbox ceilings and how many filter rules count for a mailbox, and how each tool call it allowed ended (`after_call`) |
+| `usage_hook` | No limits | Holding sends for the user's yes, keeping moved mail out of the trash and spam, limits on new mailboxes per tenant, tool calls, sends, outbox ceilings and how many filter rules count for a mailbox, and how each tool call it allowed ended (`after_call`) |
 | `watch_ownership` | This process watches every mailbox and runs every job | Several processes on one database. `owns`, `forward` and `runs` must answer at once, from memory, and `forward` drops what it gets unless you implement it |
 | `per_request_resources(true)` | One resource, at the public URL | Each host in `POSTKEEP_ALLOWED_HOSTS` (which takes `*.example.com`) its own protected resource, with strict audience checks |
 | `resource_prefix` | No prefix | Each name under a prefix, such as `/w/<name>/mcp`, its own resource; turns on per-request resources |
@@ -423,6 +423,24 @@ the trash (even a dry run), rather than holding it.
 Keep the app's own confirmation prompt on. An agent can make both calls,
 so a hold is not proof that the user said yes. An app may ask at both calls;
 its prompt is the one an agent steered by untrusted mail cannot answer.
+
+## Keeping mail out of the trash
+
+To let apps move mail but never delete it, use two methods of `UsageHook`.
+`before_call` refuses the tools that delete: `delete_message`, and whatever else
+your policy covers. `before_trash` answers for `move_message`, whose destination
+only the server can judge. It is asked for every move, also of one message and
+on a dry run, before the mailbox is opened; the default allows everything.
+
+With a refusal, a move to the trash, to spam or into a folder inside either
+fails with the refusal's message, moves nothing and ends `Refused`. On IMAP a
+folder with a usual name for trash or spam counts as one, even beside the one
+the server marks. A move to a folder that can't be told apart from them fails
+too: on IMAP, any folder but the inbox, the archive and All Mail, unless the
+server marks its trash and its spam (RFC 6154; iCloud's Junk needs no mark). The
+error then says so, if the refusal isn't retryable. Any other move goes on, on
+IMAP only where the server has `MOVE` or `UIDPLUS`, so that no other mail is
+removed with it.
 
 ## Tool errors
 

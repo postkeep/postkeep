@@ -57,6 +57,14 @@ pub const NO_UIDVALIDITY: u8 = 18;
 pub const TRASH_LEGACY: u8 = 19;
 pub const TRASH_MOVE: u8 = 20;
 pub const TRASH_UIDPLUS: u8 = 21;
+/// Marks a localised trash and spam and an archive that is trash too, beside
+/// a plain "Trash".
+pub const MARKED: u8 = 22;
+/// Marks no folder at all.
+pub const UNMARKED: u8 = 23;
+/// iCloud's folders and marks, with its UIDPLUS and no MOVE, then without either.
+pub const ICLOUD: u8 = 24;
+pub const ICLOUD_LEGACY: u8 = 25;
 
 /// Mutation commands observed on the scripted connection, without their tags.
 pub type Mutations = Arc<Mutex<Vec<String>>>;
@@ -146,7 +154,7 @@ pub async fn scripted_mail_counted(
                             accepted.fetch_add(1, SeqCst);
                             format!("{tag} OK done\r\n")
                         }
-                        (_, mode @ TRASH..=TRASH_UIDPLUS) => trash_reply(tag, &line, mode, &moved),
+                        (_, mode @ TRASH..=ICLOUD_LEGACY) => trash_reply(tag, &line, mode, &moved),
                         (_, GMAIL) if line.contains(" CAPABILITY") => {
                             format!("* CAPABILITY IMAP4rev1 X-GM-EXT-1 MOVE\r\n{tag} OK done\r\n")
                         }
@@ -222,9 +230,9 @@ pub async fn scripted_mail_counted(
 fn trash_reply(tag: &str, line: &str, mode: u8, moved: &Mutex<BTreeSet<u32>>) -> String {
     let info = if line.contains(" CAPABILITY") {
         let extensions = match mode {
-            TRASH_LEGACY => "",
+            TRASH_LEGACY | ICLOUD_LEGACY => "",
             TRASH_MOVE => " MOVE",
-            TRASH_UIDPLUS => " UIDPLUS",
+            TRASH_UIDPLUS | ICLOUD => " UIDPLUS",
             _ => " UIDPLUS MOVE",
         };
         format!("* CAPABILITY IMAP4rev1{extensions}\r\n")
@@ -233,6 +241,28 @@ fn trash_reply(tag: &str, line: &str, mode: u8, moved: &Mutex<BTreeSet<u32>>) ->
     } else if line.contains(" LIST ") && mode == FALLBACK_TRASH {
         "* LIST (\\NoSelect \\Trash) \"/\" \"Trash parent\"\r\n* LIST () \"/\" \"Trash\"\r\n"
             .to_owned()
+    } else if line.contains(" LIST ") && mode >= MARKED {
+        let folders: &[(&str, &str)] = match mode {
+            MARKED => &[
+                ("", "INBOX"),
+                ("\\Trash", "Papierkorb"),
+                ("", "Papierkorb/2026"),
+                ("\\Junk", "Werbung"),
+                ("\\Archive \\Trash", "Ablage"),
+                ("", "Trash"),
+                ("", "Projects"),
+            ],
+            UNMARKED => &[("", "INBOX"), ("", "Archive"), ("", "Projects")],
+            _ => &[
+                ("", "INBOX"),
+                ("\\Sent", "Sent Messages"),
+                ("\\Trash", "Deleted Messages"),
+                ("", "Junk"),
+                ("", "Projects"),
+            ],
+        };
+        let entry = |(mark, name): &(&str, &str)| format!("* LIST ({mark}) \"/\" \"{name}\"\r\n");
+        folders.iter().map(entry).collect()
     } else if line.contains(" LIST ") {
         "* LIST (\\Trash) \"/\" \"Papierkorb\"\r\n* LIST () \"/\" \"INBOX\"\r\n\
          * LIST () \"/\" \"Custom Trash\"\r\n"
@@ -242,6 +272,7 @@ fn trash_reply(tag: &str, line: &str, mode: u8, moved: &Mutex<BTreeSet<u32>>) ->
     } else if let Some((_, set)) = line.split_once(" UID SEARCH UID ") {
         let present = match mode {
             TRASH | NO_UIDVALIDITY | TRASH_LEGACY | TRASH_MOVE | TRASH_UIDPLUS => vec![1, 2],
+            MARKED..=ICLOUD_LEGACY => (1..=9).collect(),
             TRASH_ADDED => vec![1, 2, 3],
             TRASH_SWAPPED => vec![1, 3],
             TRASH_MORE => (1..=u32::try_from(postkeep::tools::MOST_IDS).unwrap() + 3).collect(),
@@ -274,6 +305,7 @@ fn trash_reply(tag: &str, line: &str, mode: u8, moved: &Mutex<BTreeSet<u32>>) ->
             match mode {
                 NO_TRASH => "\"Archive\"",
                 FALLBACK_TRASH => "\"Trash\"",
+                MARKED | UNMARKED => folder,
                 _ => "\"Papierkorb\"",
             }
         );

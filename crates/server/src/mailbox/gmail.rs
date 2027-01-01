@@ -21,7 +21,7 @@ use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
 use futures::StreamExt as _;
 use postkeep_auth::ToolErrorCode;
 use postkeep_mail::{
-    AttachmentData, EmailAddress, MessageFlags, OutgoingMessage, Paging, Reply, SendOptions,
+    AttachmentData, EmailAddress, Fate, MessageFlags, OutgoingMessage, Paging, Reply, SendOptions,
     SentCopy, SentMessage, mime,
 };
 use postkeep_store::Provider;
@@ -202,8 +202,13 @@ enum Folder {
 }
 
 impl Folder {
-    fn is_trash(&self) -> bool {
-        matches!(self, Self::Label(label) if label == "TRASH")
+    /// What becomes of mail moved here.
+    fn fate(&self) -> Fate {
+        match self {
+            Self::Label(label) if label == "TRASH" => Fate::Trash,
+            Self::Label(label) if label == "SPAM" => Fate::Lost,
+            Self::Label(_) | Self::AllMail => Fate::Kept,
+        }
     }
 }
 
@@ -692,14 +697,9 @@ impl GmailMailbox {
 
     async fn destination(&self, change: &Change) -> MailboxResult<Option<Folder>> {
         match change {
-            Change::Move { name, refuse_trash } => {
+            Change::Move { name, guard } => {
                 let folder = self.resolve(name).await?;
-                if *refuse_trash && folder.is_trash() {
-                    return Err(MailboxError::coded(
-                        ToolErrorCode::InvalidInput,
-                        super::BULK_TRASH_REFUSAL,
-                    ));
-                }
+                guard.check(folder.fate())?;
                 Ok(Some(folder))
             }
             Change::Trash => Ok(Some(Folder::Label("TRASH".to_owned()))),
@@ -1276,17 +1276,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_resolved_trash_label_is_guarded() {
-        for (name, is_trash) in [
-            ("Trash", true),
-            ("Deleted Messages", true),
-            ("TRASH", true),
-            ("INBOX", false),
-            ("All Mail", false),
+    fn only_the_resolved_trash_and_spam_labels_are_guarded() {
+        for (name, fate) in [
+            ("Trash", Fate::Trash),
+            ("Deleted Messages", Fate::Trash),
+            ("TRASH", Fate::Trash),
+            ("Spam", Fate::Lost),
+            ("Junk", Fate::Lost),
+            ("SPAM", Fate::Lost),
+            ("INBOX", Fate::Kept),
+            ("All Mail", Fate::Kept),
         ] {
-            assert_eq!(system_folder(name).unwrap().is_trash(), is_trash);
+            assert_eq!(system_folder(name).unwrap().fate(), fate, "{name}");
         }
-        assert!(!Folder::Label("Label_123".to_owned()).is_trash());
+        assert_eq!(Folder::Label("Label_123".to_owned()).fate(), Fate::Kept);
     }
 
     #[test]
@@ -1377,7 +1380,7 @@ mod tests {
     fn kept_folders_share_the_move_label_rule_and_exempt_spam_trash_and_archive() {
         let move_to = Change::Move {
             name: "Receipts".to_owned(),
-            refuse_trash: false,
+            guard: crate::mailbox::TrashGuard::Off,
         };
         for source in ["INBOX", "SPAM", "TRASH", "Receipts", "All Mail"] {
             let source = system_folder(source).unwrap_or_else(|| Folder::Label(source.to_owned()));

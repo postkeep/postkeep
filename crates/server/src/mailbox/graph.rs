@@ -21,7 +21,7 @@ use axum::http::{HeaderName, Method, StatusCode, header};
 use base64::Engine as _;
 use postkeep_auth::ToolErrorCode;
 use postkeep_mail::{
-    AttachmentData, EmailAddress, Message, MessageFlags, OutgoingAttachment, OutgoingMessage,
+    AttachmentData, EmailAddress, Fate, Message, MessageFlags, OutgoingAttachment, OutgoingMessage,
     Paging, Reply, SendOptions, SentCopy, SentMessage, holds, holds_addresses, mime,
 };
 use postkeep_store::Provider;
@@ -45,7 +45,7 @@ use super::id::{self, GRAPH_PREFIX};
 use super::{
     Change, Criteria, Cutoff, DRAFT_UNCONFIRMED, Fetched, FolderEntry, IdsFrom, MAY_HAVE_BEEN_SENT,
     MailboxError, MailboxResult, Mode, NOTHING_LEFT, Outcome, Page, SavedDraft, Selected, Selector,
-    SendError, Status, Summary, TIME_EXHAUSTED, account_store_code, maybe_sent,
+    SendError, Status, Summary, TIME_EXHAUSTED, TrashGuard, account_store_code, maybe_sent,
     provider_may_have_acted, provider_outcomes, too_large_to_forward, unanswered,
 };
 
@@ -592,12 +592,21 @@ impl GraphMailbox {
 
     /// Resolves a folder name from a tool call.
     async fn resolve(&self, name: &str) -> MailboxResult<FolderRef> {
+        Ok(self.resolve_listed(name).await?.0)
+    }
+
+    /// Like [`Self::resolve`], with the folders it listed: none for a
+    /// well-known name.
+    async fn resolve_listed(
+        &self,
+        name: &str,
+    ) -> MailboxResult<(FolderRef, Vec<(String, GraphFolder)>)> {
         let name = name.trim().trim_matches('/');
         if let Some(well_known) = well_known(name) {
-            return Ok(FolderRef(well_known.to_owned()));
+            return Ok((FolderRef(well_known.to_owned()), Vec::new()));
         }
         let folders = self.all_folders().await?;
-        folders
+        let folder = folders
             .iter()
             .find(|(path, _)| path.eq_ignore_ascii_case(name))
             .or_else(|| folders.iter().find(|(_, folder)| folder.id == name))
@@ -607,7 +616,8 @@ impl GraphMailbox {
                     ToolErrorCode::NotFound,
                     format!("there is no folder named {name:?}; use a name from list_folders"),
                 )
-            })
+            })?;
+        Ok((folder, folders))
     }
 
     async fn folder_id(&self, name: &str) -> MailboxResult<String> {
@@ -1000,24 +1010,53 @@ impl GraphMailbox {
             .transpose()
     }
 
+    /// What becomes of mail moved to `folder`, found in `folders`, as far as
+    /// `guard` needs to know: only [`TrashGuard::Keep`] asks which is the spam.
+    async fn fate(
+        &self,
+        folder: &FolderRef,
+        folders: &[(String, GraphFolder)],
+        guard: &TrashGuard,
+    ) -> MailboxResult<Fate> {
+        if *guard == TrashGuard::Off {
+            return Ok(Fate::Kept);
+        }
+        match well_known(&folder.0) {
+            Some("deleteditems") => return Ok(Fate::Trash),
+            Some("junkemail") => return Ok(Fate::Lost),
+            Some(_) => return Ok(Fate::Kept),
+            None => {}
+        }
+        let trash = self.folder_id("deleteditems").await?;
+        if folder.0 == trash {
+            return Ok(Fate::Trash);
+        }
+        if *guard == TrashGuard::Bulk {
+            return Ok(Fate::Kept);
+        }
+        let spam = self.folder_id("junkemail").await?;
+        let listed = |id: &str| folders.iter().any(|(_, other)| other.id == id);
+        if !listed(&trash) || !listed(&spam) {
+            return Ok(Fate::Unknown);
+        }
+        // A folder moved while they were listed can be there at two paths.
+        let is_lost = folders.iter().any(|(path, other)| {
+            other.id == folder.0
+                && folders.iter().any(|(parent, other)| {
+                    (other.id == trash || other.id == spam)
+                        && path
+                            .strip_prefix(parent.as_str())
+                            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+                })
+        });
+        Ok(if is_lost { Fate::Lost } else { Fate::Kept })
+    }
+
     async fn destination(&self, change: &Change) -> MailboxResult<Option<FolderRef>> {
         match change {
-            Change::Move { name, refuse_trash } => {
-                let folder = self.resolve(name).await?;
-                if *refuse_trash
-                    && match well_known(&folder.0) {
-                        Some(name) => name == "deleteditems",
-                        None => {
-                            self.same_folder(&folder, &FolderRef("deleteditems".to_owned()))
-                                .await?
-                        }
-                    }
-                {
-                    return Err(MailboxError::coded(
-                        ToolErrorCode::InvalidInput,
-                        super::BULK_TRASH_REFUSAL,
-                    ));
-                }
+            Change::Move { name, guard } => {
+                let (folder, folders) = self.resolve_listed(name).await?;
+                guard.check(self.fate(&folder, &folders, guard).await?)?;
                 Ok(Some(folder))
             }
             Change::Trash => Ok(Some(FolderRef("deleteditems".to_owned()))),
@@ -2777,7 +2816,7 @@ mod tests {
                     .await;
                 Change::Move {
                     name: "Parent/Target".to_owned(),
-                    refuse_trash: false,
+                    guard: TrashGuard::Off,
                 }
             }
             "late_401" | "late_refresh" => {
@@ -3018,7 +3057,7 @@ mod tests {
                 IdsFrom::Selection,
                 &Change::Move {
                     name: "Archive".to_owned(),
-                    refuse_trash: false,
+                    guard: TrashGuard::Off,
                 },
                 Mode::Act,
                 Instant::now() + Duration::from_secs(1),
@@ -3657,7 +3696,7 @@ mod tests {
                 &criteria,
                 &Change::Move {
                     name: "Archive".to_owned(),
-                    refuse_trash: false,
+                    guard: TrashGuard::Off,
                 },
                 10,
                 Instant::now() + Duration::from_secs(30),

@@ -67,7 +67,8 @@ use crate::mailbox::selection::{MAILBOX_REFUSAL, REFUSAL, SearchSelection};
 use crate::mailbox::{
     ALREADY_UNSEEN, Change, Criteria, IdsFrom, MAY_HAVE_BEEN_SENT, Mailbox, MailboxCapabilities,
     MailboxError, Mode, NOTHING_LEFT, Outcome as ChangeOutcome, SEARCH_TIME_EXHAUSTED, Selected,
-    Selector, ServerFeatures, Status, Summary, TIME_EXHAUSTED, account_store_code, send_again_only,
+    Selector, ServerFeatures, Status, Summary, TIME_EXHAUSTED, TrashGuard, account_store_code,
+    send_again_only,
 };
 use crate::metrics::Metrics;
 use crate::pool::{Fingerprint, ImapPool};
@@ -618,10 +619,10 @@ impl MailTools {
 
     /// The same tools asking `hook` before every call and every message
     /// they send, and telling it how each call it allowed ended; see
-    /// [`UsageHook::before_call`], [`UsageHook::before_send`] and
-    /// [`UsageHook::after_call`]. Message refusals, holds, search counts
-    /// and change results reach `after_call` through the request log of
-    /// [`crate::app::router`].
+    /// [`UsageHook::before_call`], [`UsageHook::before_send`],
+    /// [`UsageHook::before_trash`] and [`UsageHook::after_call`]. Message and
+    /// move refusals, holds, search counts and change results reach
+    /// `after_call` through the request log of [`crate::app::router`].
     #[must_use]
     pub fn with_usage_hook(self, hook: Arc<dyn UsageHook>) -> Self {
         let mut context = Arc::unwrap_or_clone(self.context);
@@ -777,8 +778,20 @@ pub(crate) fn mailbox_error(err: MailboxError) -> ToolError {
             retry_after_seconds,
             message,
         } => ToolError::new(code, message).with_delay(retry_after_seconds),
+        MailboxError::Refused(refusal) => ToolError::from_refusal(&refusal),
         MailboxError::Deadline => ToolError::new(ToolErrorCode::Timeout, TIME_EXHAUSTED),
     }
+}
+
+/// [`mailbox_error`] for a change, noting a move the usage hook refused.
+fn change_error(parts: &Parts, err: MailboxError) -> ToolError {
+    if matches!(err, MailboxError::Refused(_)) {
+        tracing::info!("the usage hook refused a move");
+        if let Some(note) = Note::of(Some(parts)) {
+            note.refused();
+        }
+    }
+    mailbox_error(err)
 }
 
 fn invalid_input(message: impl Into<String>) -> ToolError {
@@ -3702,13 +3715,29 @@ impl MailTools {
             .map_err(|_| invalid_input("could not read the move arguments"))?;
         let name = params.destination;
         let inputs = action_params!(params).selectors(false)?;
-        let refuse_trash = inputs.bulk
+        let refusal = match self.context.usage.as_deref() {
+            Some(usage) => {
+                let call = asked_call(&parts, "move_message", &arguments)?;
+                usage.before_trash(call).await.err()
+            }
+            None => None,
+        };
+        let guard = if let Some(refusal) = refusal {
+            TrashGuard::Keep(refusal)
+        } else if inputs.bulk
             && self
                 .asks_to_hold(&parts, "move_message", std::slice::from_ref(&arguments))
-                .await?;
-        let change = Change::Move { name, refuse_trash };
+                .await?
+        {
+            TrashGuard::Bulk
+        } else {
+            TrashGuard::Off
+        };
+        // Removing the originals must not remove other mail marked deleted.
+        let exact = matches!(guard, TrashGuard::Keep(_));
+        let change = Change::Move { name, guard };
         let targets = self.targets(&parts, inputs, &change, false).await?;
-        self.act(&parts, targets, change, false, false)
+        self.act(&parts, targets, change, false, exact)
             .await
             .map(Json)
     }
@@ -4386,6 +4415,26 @@ fn decode_selection(value: &str, parts: &Parts) -> Result<SearchSelection, ToolE
     })
 }
 
+/// The call to `tool` that the usage hook is asked about, with its parsed
+/// `arguments`.
+fn asked_call<'a>(
+    parts: &'a Parts,
+    tool: &'a str,
+    arguments: &'a serde_json::Value,
+) -> Result<ToolCall<'a>, ToolError> {
+    let caller = parts
+        .extensions
+        .get::<Authenticated>()
+        .ok_or_else(|| ToolError::new(ToolErrorCode::AuthRequired, "not authenticated"))?;
+    let selected = match parts.extensions.get::<Selection>() {
+        Some(Selection::Mailbox(account)) => Some(account),
+        _ => None,
+    };
+    Ok(ToolCall::new(tool, caller)
+        .with_arguments(arguments.as_object())
+        .with_mailbox(selected))
+}
+
 struct Targets {
     inputs: ActionInputs,
     listed: Option<Selected>,
@@ -4468,7 +4517,7 @@ impl MailTools {
                     mailbox
                         .selected(&selection, change, MOST_IDS, deadline)
                         .await
-                        .map_err(mailbox_error)?,
+                        .map_err(|err| change_error(parts, err))?,
                 );
             } else if permanent {
                 mailbox.deletable(&inputs.ids[0]).map_err(mailbox_error)?;
@@ -4566,7 +4615,7 @@ impl MailTools {
         let outcomes = mailbox
             .apply_with_confirmation(&ids, ids_from, &change, mode, deadline, confirmed_delete)
             .await
-            .map_err(mailbox_error)?;
+            .map_err(|err| change_error(parts, err))?;
         let uncertain = outcomes
             .iter()
             .any(|out| out.status == Status::Ok && out.reason == ALREADY_UNSEEN);
@@ -4814,19 +4863,8 @@ impl MailTools {
         let Some(usage) = self.context.usage.as_deref() else {
             return Ok(false);
         };
-        let caller = parts
-            .extensions
-            .get::<Authenticated>()
-            .ok_or_else(|| ToolError::new(ToolErrorCode::AuthRequired, "not authenticated"))?;
-        let selected = match parts.extensions.get::<Selection>() {
-            Some(Selection::Mailbox(account)) => Some(account),
-            _ => None,
-        };
         for arguments in calls {
-            let call = ToolCall::new(tool, caller)
-                .with_arguments(arguments.as_object())
-                .with_mailbox(selected);
-            if usage.holds(call).await {
+            if usage.holds(asked_call(parts, tool, arguments)?).await {
                 return Ok(true);
             }
         }
@@ -4969,7 +5007,7 @@ impl MailTools {
                 tracing::info!(tool = sending.tool, "the usage hook refused a message");
             }
             if let Some(note) = Note::of(Some(parts)) {
-                note.send_refused();
+                note.refused();
             }
             ToolError::from_refusal(&refusal)
         })
@@ -4978,7 +5016,7 @@ impl MailTools {
 
 /// Tells the usage hook how a call its checks allowed ended, exactly once:
 /// when the call answers, or when it is dropped before that, which counts as
-/// failed. Message refusals, holds, search counts and change results
+/// failed. Message and move refusals, holds, search counts and change results
 /// come from the request's [`Note`].
 struct CallEnded {
     usage: Arc<dyn UsageHook>,
@@ -5002,7 +5040,7 @@ impl CallEnded {
 impl Drop for CallEnded {
     fn drop(&mut self) {
         let note = self.note.as_ref();
-        let outcome = if note.is_some_and(Note::was_send_refused) {
+        let outcome = if note.is_some_and(Note::was_refused) {
             Outcome::Refused
         } else if self.done {
             Outcome::Done
@@ -5483,7 +5521,7 @@ mod tests {
     fn single_change_sentences_and_errors_keep_their_contract() {
         use std::collections::BTreeMap;
 
-        use super::{Change, Counts, Mode, SEARCH_TIME_EXHAUSTED, Status, mail_error};
+        use super::{Change, Counts, Mode, SEARCH_TIME_EXHAUSTED, Status, TrashGuard, mail_error};
         let run = single_change_result;
         assert_eq!(
             mail_error(postkeep_mail::Error::TimeExhausted).message(),
@@ -5506,7 +5544,7 @@ mod tests {
             (
                 Change::Move {
                     name: "Archive".to_owned(),
-                    refuse_trash: false,
+                    guard: TrashGuard::Off,
                 },
                 "graph.old-1",
                 "moved message graph.old-1 to Archive; its new id is new-1".to_owned(),
@@ -5569,7 +5607,7 @@ mod tests {
     }
 
     fn assert_single_already_and_no_new_id() {
-        use super::{Change, Counts, Mode, Status};
+        use super::{Change, Counts, Mode, Status, TrashGuard};
         let ok = |id: &str, reason: &str, change: &Change| {
             single_change_result(
                 id.to_owned(),
@@ -5584,7 +5622,7 @@ mod tests {
         };
         let moved = Change::Move {
             name: "Archive".to_owned(),
-            refuse_trash: false,
+            guard: TrashGuard::Off,
         };
         let imap_id = crate::mailbox::id::imap_id("INBOX", 88, Some(7));
         let already = ok(&imap_id, "already there", &moved);
@@ -5624,7 +5662,7 @@ mod tests {
     }
     #[test]
     fn change_summary_reports_already_and_move_ids_including_trash() {
-        use super::{Change, ChangeOutcome, Mode, Status, summary};
+        use super::{Change, ChangeOutcome, Mode, Status, TrashGuard, summary};
         let out = |uid, reason: &str, new_id: Option<&str>| ChangeOutcome {
             id: crate::mailbox::id::imap_id("INBOX", uid, Some(1)),
             status: Status::Ok,
@@ -5634,7 +5672,7 @@ mod tests {
         };
         let moved = Change::Move {
             name: "Archive".to_owned(),
-            refuse_trash: false,
+            guard: TrashGuard::Off,
         };
         for (mode, change, ids, expected) in [
             (
@@ -5673,10 +5711,10 @@ mod tests {
 
     #[test]
     fn bulk_move_ids_are_capped_independently_and_serialized_in_order() {
-        use super::{Change, ChangeOutcome, IMAP_PREFIX, Mode, Status, summary};
+        use super::{Change, ChangeOutcome, IMAP_PREFIX, Mode, Status, TrashGuard, summary};
         let archive = Change::Move {
             name: "Archive".to_owned(),
-            refuse_trash: false,
+            guard: TrashGuard::Off,
         };
         for (change, destination, mapped, unmapped, omission) in [
             (&archive, "Archive", 50, 50, None),
@@ -5773,11 +5811,11 @@ mod tests {
 
     #[test]
     fn change_summary_counts_a_preview_with_an_unchecked_destination() {
-        use super::{Change, ChangeOutcome, Mode, Status, single_summary, summary};
+        use super::{Change, ChangeOutcome, Mode, Status, TrashGuard, single_summary, summary};
         let caveat = "the source folder doesn't show what the destination already held";
         let change = Change::Move {
             name: "INBOX".to_owned(),
-            refuse_trash: false,
+            guard: TrashGuard::Off,
         };
         let out = || ChangeOutcome {
             id: "id".to_owned(),
@@ -5966,7 +6004,7 @@ mod tests {
                     assert_eq!(i, admissions.fetch_add(1, Relaxed));
                     match (case, i) {
                         ("refuse first", 0) | ("refuse third", 2) => {
-                            note.send_refused();
+                            note.refused();
                             return Err(ToolError::new(ToolErrorCode::RateLimited, "stopped"));
                         }
                         ("cancel in admission", 1) => token.cancel(),
@@ -6012,11 +6050,7 @@ mod tests {
                 (admitted, tried, Some(count)),
                 "{case}"
             );
-            assert_eq!(
-                note.was_send_refused(),
-                case.starts_with("refuse"),
-                "{case}"
-            );
+            assert_eq!(note.was_refused(), case.starts_with("refuse"), "{case}");
         }
     }
 
@@ -6122,7 +6156,7 @@ mod tests {
 
     #[test]
     fn change_summaries_cover_every_status_mix_for_each_change() {
-        use super::{Change, Mode, OutcomeKind, summary};
+        use super::{Change, Mode, OutcomeKind, TrashGuard, summary};
         let kinds = [
             OutcomeKind::Changed,
             OutcomeKind::Already,
@@ -6137,7 +6171,7 @@ mod tests {
             },
             Change::Move {
                 name: "Archive".to_owned(),
-                refuse_trash: false,
+                guard: TrashGuard::Off,
             },
             Change::Trash,
         ] {
@@ -6186,7 +6220,7 @@ mod tests {
         assert_not_found_rerun();
     }
     fn assert_not_found_rerun() {
-        use super::{Change, ChangeOutcome, Mode, Status, summary};
+        use super::{Change, ChangeOutcome, Mode, Status, TrashGuard, summary};
         let outcomes = (0..880)
             .map(|i| ChangeOutcome {
                 id: format!("id-{i}"),
@@ -6201,7 +6235,7 @@ mod tests {
             outcomes,
             &Change::Move {
                 name: "Archive".to_owned(),
-                refuse_trash: false,
+                guard: TrashGuard::Off,
             },
             Mode::Act,
             true,
@@ -6271,12 +6305,12 @@ mod tests {
 
     #[test]
     fn failed_imap_selection_moves_append_one_copy_warning() {
-        use super::{Change, ChangeOutcome, Mode, Status, summary};
+        use super::{Change, ChangeOutcome, Mode, Status, TrashGuard, summary};
         for (change, destination) in [
             (
                 Change::Move {
                     name: "Archive".to_owned(),
-                    refuse_trash: false,
+                    guard: TrashGuard::Off,
                 },
                 "Archive",
             ),
