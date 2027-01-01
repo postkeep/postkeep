@@ -69,6 +69,9 @@ const OPENED: &str = "this account's mail provider is no longer offered by this 
 const PARAGRAPH: &str = "Account tools: get_account reports the plan.";
 const OVER_LIMIT: &str = "this workspace made too many calls this minute; reading still works";
 const NO_SENDS_LEFT: &str = "a@example.com sent all the messages its plan allows today";
+const NO_DELETING: &str = "Apps can't delete mail here.";
+const IN_DOUBT: &str = "Apps can't delete mail here. This mailbox doesn't show which of its \
+    folders are the trash and spam, so mail can be moved only to the inbox or the archive.";
 const DAY: i64 = 24 * 60 * 60;
 
 struct AcceptAll;
@@ -337,6 +340,7 @@ struct Usage {
     a: AccountId,
     over_limit: AtomicBool,
     holds: AtomicBool,
+    keeps_mail: AtomicBool,
     hold_for_bcc: AtomicBool,
     send_questions: Mutex<Vec<(String, Value)>>,
     refuse_send_message: AtomicBool,
@@ -418,6 +422,17 @@ impl UsageHook for Usage {
             Err(Refusal::new(NO_SENDS_LEFT)
                 .with_retry_after(45)
                 .with_code(ToolErrorCode::RateLimited))
+        } else {
+            Ok(())
+        };
+        Box::pin(std::future::ready(verdict))
+    }
+
+    fn before_trash<'a>(&'a self, call: ToolCall<'a>) -> CheckFuture<'a> {
+        assert_eq!(call.name, "move_message");
+        assert!(call.arguments.unwrap()["destination"].is_string());
+        let verdict = if self.keeps_mail.load(Ordering::SeqCst) {
+            Err(Refusal::new(NO_DELETING))
         } else {
             Ok(())
         };
@@ -518,6 +533,7 @@ async fn harness_with(configure: impl FnOnce(&mut MailConfig)) -> Harness {
         a: a.clone(),
         over_limit: AtomicBool::new(false),
         holds: AtomicBool::new(false),
+        keeps_mail: AtomicBool::new(false),
         hold_for_bcc: AtomicBool::new(false),
         send_questions: Mutex::default(),
         refuse_send_message: AtomicBool::new(false),
@@ -1964,6 +1980,49 @@ async fn confirmed_imap_deletes_only_use_uid_scoped_mutations() {
     }
 }
 
+/// iCloud's way: it can't move, so the original is removed after a copy.
+#[tokio::test]
+async fn kept_mail_moves_on_icloud_only_with_uid_scoped_mutations() {
+    let cases: &[(u8, &[&str])] = &[
+        (
+            imap::ICLOUD,
+            &[
+                r#"UID COPY 1 "Projects""#,
+                r"UID STORE 1 +FLAGS.SILENT (\Deleted)",
+                "UID EXPUNGE 1",
+            ],
+        ),
+        (imap::ICLOUD_LEGACY, &[]),
+    ];
+    for &(mode, commands) in cases {
+        let h = harness().await;
+        h.imap_mode.store(mode, Ordering::SeqCst);
+        h.usage.keeps_mail.store(true, Ordering::SeqCst);
+        let ids = [1, 2].map(|uid| imap_id("INBOX", uid, Some(1)));
+        for destination in ["Deleted Messages", "Junk"] {
+            let args = json!({"id": ids[0], "destination": destination});
+            assert_move_refused(&h, args, NO_DELETING).await;
+        }
+        let args = json!({"id": ids[0], "destination": "Projects"});
+        let moved = tool_result(&h.limited, "search-key", "move_message", args).await;
+        if commands.is_empty() {
+            assert_eq!(mcp_request::error_meta(&moved)["code"], "unsupported");
+            let text = moved["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains("only the chosen messages"), "{text}");
+        } else {
+            assert_eq!(moved["structuredContent"]["counts"]["changed"], 1);
+            // The other mail is still there.
+            let args = json!({"ids": ids, "destination": "Projects", "dry_run": true});
+            let left = call(&h.limited, "search-key", "move_message", args)
+                .await
+                .unwrap();
+            assert_eq!(left["counts"]["changed"], 1);
+            assert_eq!(left["counts"]["not_found"], 1);
+        }
+        assert_eq!(h.imap_mutations.lock().unwrap().as_slice(), commands);
+    }
+}
+
 #[tokio::test]
 async fn a_disabled_imap_permanent_delete_does_not_ask_for_a_hold() {
     let h = harness_with(|mail| mail.permanent_delete = false).await;
@@ -2158,6 +2217,14 @@ async fn only_bulk_moves_to_trash_are_refused_when_the_hook_holds() {
     .await
     .unwrap();
     assert_eq!(deleted["new_ids"][&id], imap_id("Trash", 4, Some(2)));
+
+    // Beside a marked trash, a plain "Trash" and the spam still take bulk moves.
+    h.imap_mode.store(imap::MARKED, Ordering::SeqCst);
+    for (uid, destination) in [(5, "Trash"), (6, "Werbung"), (7, "Ablage")] {
+        let ids = [imap_id("INBOX", uid, Some(1))];
+        let moved = run(json!({"ids": ids, "destination": destination})).await;
+        assert_eq!(moved.unwrap()["counts"]["changed"], 1, "{destination}");
+    }
 }
 
 #[tokio::test]
@@ -2179,6 +2246,80 @@ async fn bulk_moves_refuse_advertised_trash_even_with_a_configured_trash() {
             "{destination}: {refused}"
         );
     }
+}
+
+/// Calls `move_message`, which must fail with the hook's refusal `text`, and
+/// checks that the hook hears it and that no mail changed.
+async fn assert_move_refused(h: &Harness, args: Value, text: &str) {
+    let before = h.imap_mutations.lock().unwrap().len();
+    h.usage.ends();
+    let shown = args.to_string();
+    let refused = tool_result(&h.limited, "search-key", "move_message", args).await;
+    assert_eq!(refused["content"][0]["text"], text, "{shown}");
+    let meta = mcp_request::error_meta(&refused);
+    assert_eq!(meta["code"], "permission_denied", "{shown}");
+    assert_eq!(h.usage.ends(), ["move_message Refused"], "{shown}");
+    assert_eq!(h.imap_mutations.lock().unwrap().len(), before, "{shown}");
+}
+
+#[tokio::test]
+async fn no_move_reaches_trash_or_spam_when_the_hook_keeps_mail() {
+    let h = harness().await;
+    h.imap_mode.store(imap::MARKED, Ordering::SeqCst);
+    h.usage.keeps_mail.store(true, Ordering::SeqCst);
+    // Refusing every such move wins over refusing only bulk ones.
+    h.usage.holds.store(true, Ordering::SeqCst);
+    let ids = [1, 2].map(|uid| imap_id("INBOX", uid, Some(1)));
+    let selection = inbox_selection(2).encode(&h.d).unwrap();
+    let targets = [
+        json!({"id": ids[0]}),
+        json!({"ids": ids}),
+        json!({"selection": selection}),
+    ];
+    let to = |target: &Value, destination: &str, dry_run: bool| {
+        let mut args = target.clone();
+        args["destination"] = json!(destination);
+        args["dry_run"] = json!(dry_run);
+        args
+    };
+    for destination in [
+        "Papierkorb",
+        "Papierkorb/2026",
+        "Werbung",
+        "Ablage",
+        "Trash",
+    ] {
+        for target in &targets {
+            for dry_run in [true, false] {
+                assert_move_refused(&h, to(target, destination, dry_run), NO_DELETING).await;
+            }
+        }
+    }
+    let moves = async |args: Value| {
+        let moved = call(&h.limited, "search-key", "move_message", args).await;
+        moved.unwrap()["counts"]["changed"].clone()
+    };
+    // Any other folder takes the mail, and mail can leave the trash.
+    let trashed = json!({"id": imap_id("Papierkorb", 3, Some(1))});
+    assert_eq!(moves(to(&trashed, "INBOX", false)).await, 1);
+    assert_eq!(moves(to(&targets[2], "Projects", true)).await, 2);
+    assert_eq!(moves(to(&targets[2], "Projects", false)).await, 2);
+
+    // A mailbox that marks nothing opens only the inbox and the archive.
+    h.imap_mode.store(imap::UNMARKED, Ordering::SeqCst);
+    let ids = [4, 5].map(|uid| imap_id("INBOX", uid, Some(1)));
+    for target in [json!({"id": ids[0]}), json!({"ids": ids})] {
+        for dry_run in [true, false] {
+            assert_move_refused(&h, to(&target, "Projects", dry_run), IN_DOUBT).await;
+        }
+    }
+    assert_eq!(moves(to(&json!({"ids": ids}), "Archive", false)).await, 2);
+    let commands = [
+        r#"UID MOVE 3 "INBOX""#,
+        r#"UID MOVE 1:2 "Projects""#,
+        r#"UID MOVE 4:5 "Archive""#,
+    ];
+    assert_eq!(h.imap_mutations.lock().unwrap().as_slice(), commands);
 }
 
 #[tokio::test]

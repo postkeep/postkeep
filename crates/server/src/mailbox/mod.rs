@@ -10,11 +10,12 @@ pub mod gmail;
 pub mod graph;
 pub mod id;
 pub mod selection;
+mod trash;
 
 use std::borrow::Cow;
 use std::time::Instant;
 
-use postkeep_auth::ToolErrorCode;
+use postkeep_auth::{Refusal, ToolErrorCode};
 use postkeep_mail::{
     AttachmentData, Check, DeleteMode, EmailAddress, Error as MailError, Flag, Folder, ImapSession,
     InFlight, MailClient, Message, MessageFlags, OutgoingMessage, Paging, Progress,
@@ -35,6 +36,7 @@ pub use capabilities::{
     AttachmentCapabilities, AuthType, IdStabilityOnMove, MailboxCapabilities, MailboxProtocol,
     MailboxProvider, OperationCapabilities, SearchCapabilities, ServerFeatures, TextMatching,
 };
+pub use trash::TrashGuard;
 
 use crate::metrics::Metrics;
 use crate::pool::{Fingerprint, ImapPool};
@@ -508,8 +510,8 @@ pub enum Change {
     Move {
         /// Destination folder.
         name: String,
-        /// Refuse if the destination is the trash.
-        refuse_trash: bool,
+        /// Which destinations to refuse.
+        guard: TrashGuard,
     },
     /// Move to the trash.
     Trash,
@@ -721,6 +723,9 @@ pub enum MailboxError {
         /// What the caller is told.
         message: String,
     },
+    /// The usage hook refused a move that could lose the mail.
+    #[error(transparent)]
+    Refused(Refusal),
 }
 
 impl MailboxError {
@@ -739,6 +744,7 @@ impl MailboxError {
     pub fn code(&self) -> ToolErrorCode {
         match self {
             Self::Coded { code, .. } => *code,
+            Self::Refused(refusal) => refusal.code().unwrap_or(ToolErrorCode::PermissionDenied),
             Self::Deadline => ToolErrorCode::Timeout,
             Self::Connect(err) | Self::Mail(err) => mail_code(err),
         }
@@ -746,12 +752,13 @@ impl MailboxError {
 
     /// The suggested retry delay in seconds, if any.
     #[must_use]
-    pub const fn retry_after_seconds(&self) -> Option<u64> {
+    pub fn retry_after_seconds(&self) -> Option<u64> {
         match self {
             Self::Coded {
                 retry_after_seconds,
                 ..
             } => *retry_after_seconds,
+            Self::Refused(refusal) => refusal.retry_after_seconds(),
             _ => None,
         }
     }
@@ -1583,34 +1590,34 @@ fn gmail_label<'a>(destination: &'a str, all: &Folder) -> Option<&'a str> {
     (!same_folder(destination, "INBOX") && !gmail_folder).then_some(destination)
 }
 
-pub(super) const BULK_TRASH_REFUSAL: &str = "Not moved: where the user confirms deletes, use \
-    delete_message with the same ids or selection to move many messages to the trash.";
+/// Where a change moves mail, LIST's folders, and whether the server is Gmail.
+type ImapDestination = (Option<String>, Vec<Folder>, bool);
 
 /// Resolve a change once, before any message changes, retaining LIST's roles.
+/// The inner error is the move's guard refusing the folder found.
 async fn imap_destination(
     session: &mut ImapSession,
     change: &Change,
     configured_trash: Option<&str>,
-) -> postkeep_mail::Result<(Option<String>, Vec<Folder>, bool)> {
+) -> postkeep_mail::Result<MailboxResult<ImapDestination>> {
     let is_gmail = session.is_gmail();
     match change {
-        Change::Flags { .. } => Ok((None, Vec::new(), is_gmail)),
-        Change::Trash => Ok((Some(session.trash_folder().await?), Vec::new(), is_gmail)),
-        Change::Move { name, refuse_trash } => {
+        Change::Flags { .. } => Ok(Ok((None, Vec::new(), is_gmail))),
+        Change::Trash => Ok(Ok((
+            Some(session.trash_folder().await?),
+            Vec::new(),
+            is_gmail,
+        ))),
+        Change::Move { name, guard } => {
             let folders = session.list_folders().await?;
             let folder = folders
                 .iter()
                 .find(|folder| same_folder(&folder.name, name))
                 .ok_or_else(|| postkeep_mail::Error::FolderNotFound(name.clone()))?;
-            if *refuse_trash
-                && (folder.special_use == Some(SpecialUse::Trash)
-                    || SpecialUse::Trash
-                        .resolve_in(&folders, configured_trash)
-                        .is_some_and(|trash| same_folder(&folder.name, trash)))
-            {
-                return Err(MailError::InvalidInput(BULK_TRASH_REFUSAL.to_owned()));
+            if let Err(refusal) = guard.check(folder.fate(&folders, configured_trash)) {
+                return Ok(Err(refusal));
             }
-            Ok((Some(folder.name.clone()), folders, is_gmail))
+            Ok(Ok((Some(folder.name.clone()), folders, is_gmail)))
         }
     }
 }
@@ -1634,12 +1641,16 @@ impl ImapMailbox {
         };
         let result = self
             .session_until(Some(deadline), async |session| {
-                let (destination, folders, _) = imap_destination(
+                let (destination, folders, _) = match imap_destination(
                     session,
                     change,
                     self.client.config().trash_folder.as_deref(),
                 )
-                .await?;
+                .await?
+                {
+                    Ok(resolved) => resolved,
+                    Err(refusal) => return Ok(Err(refusal)),
+                };
                 let role = |name: &str| {
                     folders
                         .iter()
@@ -1745,7 +1756,7 @@ impl ImapMailbox {
             .await
         {
             Err(MailboxError::Deadline) => return Ok(outcomes),
-            result => result?,
+            result => result??,
         };
         let destination = destination.as_deref();
         let folder = |name: &str| {
@@ -2274,7 +2285,7 @@ mod tests {
         for change in [
             Change::Move {
                 name: "Archive".to_owned(),
-                refuse_trash: false,
+                guard: TrashGuard::Off,
             },
             Change::Trash,
         ] {
@@ -2366,7 +2377,7 @@ mod tests {
     fn imap_all_is_kept_for_moves_but_not_for_trash_or_junk() {
         let change = Change::Move {
             name: "Archive".to_owned(),
-            refuse_trash: false,
+            guard: TrashGuard::Off,
         };
         assert!(imap_keeps_folder(
             Some(SpecialUse::All),

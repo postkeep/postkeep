@@ -519,8 +519,9 @@ notices.
   call `delete_message` covers this too, as does permission to `move_message`
   with the trash as its destination, which is not marked destructive.
   Where an embedding holds bulk deletes, it can refuse bulk moves to the trash
-  too; a single-message move still works. Trash can be undone; permanent
-  deletion stays one message a call.
+  too; a single-message move still works, unless its `before_trash` refuses
+  every move to the trash or spam. Trash can be undone; permanent deletion
+  stays one message a call.
 - **A selection is a checksum, not a seal.** It catches a garbled search or
   one passed with another mailbox, but does only what a new search by the
   same caller would. A selection planted in mail can carry a working tag.

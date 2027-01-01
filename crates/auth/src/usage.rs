@@ -135,7 +135,8 @@ pub enum Outcome {
     /// The tool answered with a result.
     Done,
     /// [`UsageHook::before_send`] refused the message the call was to send,
-    /// and the caller got that refusal as the tool's error or a batch entry.
+    /// or [`UsageHook::before_trash`] refused where it was to move mail, and
+    /// the caller got that refusal as the tool's error or a batch entry.
     Refused,
     /// The tool answered with an error, the call failed with a protocol
     /// error, or it stopped before it answered.
@@ -295,7 +296,8 @@ pub trait UsageHook: Send + Sync + 'static {
     /// never runs for a call refused by a check or the mailbox selector.
     ///
     /// `end` says [`Outcome::Done`]; [`Outcome::Refused`] when
-    /// [`before_send`](Self::before_send) refused the call's message, a
+    /// [`before_send`](Self::before_send) or
+    /// [`before_trash`](Self::before_trash) refused the call, a
     /// refusal this hook has already seen; or [`Outcome::Failed`] for a
     /// tool error or a protocol error. A search that answered gives how
     /// many messages it matched ([`CallEnd::found`]). The server learns of
@@ -338,6 +340,21 @@ pub trait UsageHook: Send + Sync + 'static {
     /// allows every message.
     fn before_send<'a>(&'a self, sending: Sending<'a>) -> CheckFuture<'a> {
         let _ = sending;
+        Box::pin(std::future::ready(Ok(())))
+    }
+
+    /// Whether a `move_message` may put mail in the trash or spam. It runs for
+    /// every one, a dry run too, after [`before_call`](Self::before_call)
+    /// allowed the call and before the mailbox is opened, with the arguments
+    /// as [`holds`](Self::holds) gets them. A [`Refusal`] stops the call, as
+    /// its error and before anything is moved, if the destination is the
+    /// trash, spam or a folder inside either, or if the mailbox doesn't show
+    /// that it is none of them. Any other move goes on, if the mail server
+    /// can remove only the moved messages from their folder. A bulk move this
+    /// refuses doesn't ask `holds`, and `delete_message` never asks this:
+    /// refuse it in `before_call`. The default allows every destination.
+    fn before_trash<'a>(&'a self, call: ToolCall<'a>) -> CheckFuture<'a> {
+        let _ = call;
         Box::pin(std::future::ready(Ok(())))
     }
 

@@ -30,6 +30,7 @@ use postkeep::app::{self, AppConfig};
 use postkeep::mailbox::id::{imap_id, parse_imap_id};
 use postkeep::mailbox::{
     Change, Criteria, Cutoff, Mailbox, MailboxCapabilities, NOTHING_LEFT, Selected, ServerFeatures,
+    TrashGuard,
     selection::{REFUSAL, SearchSelection},
 };
 use postkeep::tools::{GET_MAILBOX_CAPABILITIES, LEFT_OUT};
@@ -1119,7 +1120,7 @@ async fn imap_deadline_is_checked_after_pooled_session_validation() {
             &selection,
             &Change::Move {
                 name: "Archive".to_owned(),
-                refuse_trash: false,
+                guard: TrashGuard::Off,
             },
             most,
             Instant::now() + Duration::from_secs(5),
@@ -1192,7 +1193,7 @@ async fn selected_uids(mailbox: &Mailbox, criteria: Criteria) -> Vec<u32> {
             },
             &Change::Move {
                 name: "Archive".to_owned(),
-                refuse_trash: false,
+                guard: TrashGuard::Off,
             },
             postkeep::tools::MOST_IDS,
             Instant::now() + Duration::from_secs(5),

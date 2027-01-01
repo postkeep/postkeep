@@ -65,7 +65,7 @@ pub use config::{
 pub use credentials::{Credentials, normalize_app_password};
 pub use error::{Error, ProtocolErrorKind, Result};
 pub use imap::{
-    Changed, Check, DeleteMode, Folder, FolderState, IdleEvent, ImapSession, InFlight,
+    Changed, Check, DeleteMode, Fate, Folder, FolderState, IdleEvent, ImapSession, InFlight,
     MessageBatch, NewMessage, Progress, SpecialUse, UID_SET_MAX, already_in_trash,
     check_permanent_delete, same_folder,
 };

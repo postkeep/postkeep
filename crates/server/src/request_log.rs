@@ -46,8 +46,8 @@ struct Noted {
     caller: Mutex<Option<(String, String)>>,
     tool: OnceLock<String>,
     outcome: OnceLock<&'static str>,
-    /// The usage hook refused the message the tool call was to send.
-    send_refused: OnceLock<()>,
+    /// The usage hook refused the message or move the tool call was to make.
+    refused: OnceLock<()>,
     held: OnceLock<()>,
     /// How many messages a search matched.
     found: OnceLock<usize>,
@@ -115,7 +115,7 @@ impl Note {
             caller: Mutex::new(None),
             tool: OnceLock::new(),
             outcome: OnceLock::new(),
-            send_refused: OnceLock::new(),
+            refused: OnceLock::new(),
             held: OnceLock::new(),
             found: OnceLock::new(),
             changes: OnceLock::new(),
@@ -144,14 +144,14 @@ impl Note {
         let _ = self.0.tool.set(name.to_owned());
     }
 
-    /// Notes that the usage hook refused the call's message.
-    pub fn send_refused(&self) {
-        let _ = self.0.send_refused.set(());
+    /// Notes that the usage hook refused the call's message or move.
+    pub fn refused(&self) {
+        let _ = self.0.refused.set(());
     }
 
-    /// Whether the usage hook refused the call's message.
-    pub fn was_send_refused(&self) -> bool {
-        self.0.send_refused.get().is_some()
+    /// Whether the usage hook refused the call's message or move.
+    pub fn was_refused(&self) -> bool {
+        self.0.refused.get().is_some()
     }
 
     /// Notes that the call was held without acting.
