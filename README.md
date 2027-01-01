@@ -2,6 +2,8 @@
 
 # postkeep
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-postkeep-postkeep-febe1554/badge.svg)](https://www.tensorblock.co/mcp/servers/github-postkeep-postkeep-febe1554)
+
 postkeep is a free, MIT-licensed MCP server for iCloud, Gmail, Outlook,
 Fastmail, Yahoo and IMAP mail. Your agent can search, read, reply and file,
 and a webhook can tell it when new mail arrives.
